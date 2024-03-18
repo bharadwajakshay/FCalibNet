@@ -18,6 +18,9 @@ open3d = "*"
 torchsummary = "*"
 torchinfo = "*"
 torch-tb-profiler = "*"
+mmdet3d = "*"
+mmcv = "*"
+mmdet = "*"
 
 [dev-packages]
 
