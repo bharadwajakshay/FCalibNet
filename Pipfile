@@ -19,6 +19,9 @@ torchsummary = "*"
 torchinfo = "*"
 torch-tb-profiler = "*"
 scikit-learn = "*"
+mmdet3d = "*"
+mmcv = "*"
+mmdet = "*"
 
 [dev-packages]
 
