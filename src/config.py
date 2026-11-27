@@ -1,17 +1,17 @@
 import os
 name = "FCalib_w_SWIN_CA"
 mode = "Train" # Train / # Evaluate
-datasetFile = "/home/akshay/kitti_Dataset_40_1/calibData.json"
+datasetFile = "/mnt/data/kitti/kitti_60_4/calibData.json"
 checkpointDir = os.path.join(os.getcwd(), 'checkpoints')
 logDir = os.path.join(os.getcwd(),'logs')
 DDPT = False # Distributed Data Parallel Training
 DPT = False # Data Parallel Training
 modelParallel = False # Need this for Unet3D
 optimizer = "Adam" # 'Adam'/"SGD"
-architecture = 'swin' # options 'swin' / 'resnet'
+architecture = 'resnet' # options 'swin' / 'resnet'
 run_profiler = False
-use_TestData = True
-
+use_TestData = False
+overfitData = True
 # Scheduler  deteails 
 # ROP = Reduce on Platue
 scheduler = dict(
@@ -47,5 +47,5 @@ chkPointFileName = '2024_2_3_21:18_ED_2.0538178968429563.pth'
 loss = ["MANHATTAN","GEODESIC","EUCTR"]
 
 # Loss weight needs to be the same size as loss 
-lossWeight = [10,2,1]
+lossWeight = [0.5,2,1]
 

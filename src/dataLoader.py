@@ -9,14 +9,18 @@ import time
 import logging
 import torch
 from torchvision import transforms
-_debug = False
+from nuscenes.utils.data_classes import LidarPointCloud
+from dataLoaderUtils import range_projection, applyTransformation, renderLiDARImageOverLap
+
+
+
+_debug = True
 
 
 
 class dataLoader(Dataset):
     def __init__ (self, filename, arch='resnet',
-                        mode='train', device = 'cpu',
-                        reducedList = 'False'):
+                        mode='train', reducedList = False, overfit=False):
         logging.info(f"initializing data loader.")
 
         self.datafile = filename
@@ -24,7 +28,6 @@ class dataLoader(Dataset):
         with open(self.datafile,'r') as jsonFile:
             self.data = json.load(jsonFile)
             
-        self.device = device
         self.arch = arch
 
         if self.arch == 'resnet':
@@ -37,17 +40,24 @@ class dataLoader(Dataset):
         if not reducedList:
             trainIdx = int(len(self.data)*0.8)
         else:
-            trainIdx = 3000
+            trainIdx = 300
 
         if not reducedList:
             testIdx = int(len(self.data)*0.9)
         else:
-            testIdx = 5000
+            testIdx = 500
+
+        if overfit and not reducedList:
+            trainIdx = 10000
+
 
         if mode =='train':
             self.data = self.data[:trainIdx]
            
         if mode =='test':
+            if overfit and not reducedList:
+                trainIdx = int(len(self.data)*0.8)
+                
             self.data = self.data[trainIdx:testIdx]
        
         if mode =='evaluate':
@@ -56,7 +66,8 @@ class dataLoader(Dataset):
         # Define preprocessing Pipeline
         self.imgTensorPreProc = transforms.Compose([
             transforms.ToTensor(),
-            transforms.Resize((self.colorImageHeight,self.colorImageWidth)),
+            transforms.
+            transforms.Resize((self.colorImageHeight,self.colorImageWidth),antialias=None),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
         
         self.ptCldPerProc =  transforms.Compose([transforms.ToTensor()])
@@ -122,15 +133,56 @@ class dataLoader(Dataset):
 
         return mat
     
+    '''
     def normalizePtCld(self,ptcld):
         points = np.zeros_like(ptcld)
         mean = np.mean(ptcld,axis=(0,1))
         scale = np.linalg.norm(ptcld[:,:,:3],2,axis=2)
         points[:,:,:3] = ptcld[:,:,:3] - mean[:3]
         points[:,:,:3] /=scale.max()
+        
+        # Normalize intensity 
         points[:,:,-1] /= ptcld[:,:,-1].max(axis=(0,1))
+
         points[:,:,3] = ptcld[:,:,3]
         return points
+    
+    '''
+
+    def normalizePtCld(self,ptcld):
+        # The input structure to the normalize pointcloud is 
+        # ptcld [h,w,0] = x
+        # ptcld [h,w,1] = y
+        # ptcld [h,w,2] = z
+        # ptcld [h,w,3] = pixel validity recognized by -1 where pixel
+        # ptcld [h,w,4] = pixel intensity
+         
+        # The data cannot be normalized directly as some values are -1 where data is not present.
+        # This skews the represented mean and posibly scale. Hence. Need to get only valid points 
+        # from the pointcloud to calculate the mean and scale
+
+        assert len(ptcld.shape) == 3
+        assert ptcld.shape[-1] == 5
+        
+        points = np.ones_like(ptcld)*-1
+
+
+        [r,c] = np.where(ptcld[:,:,3]!=-1)
+
+        mean = np.mean(ptcld[r,c,:3],axis=0)
+        scale = np.linalg.norm(ptcld[r,c,:3],2,axis=1)
+        meanSubPts = ptcld[r,c,:3] - mean[:3]
+        meanSubPts /= scale.max()
+
+        points[r,c,:3] = meanSubPts
+        points[:,:,3:] = ptcld[:,:,3:]
+
+        # Normalize intensity values
+        points[r,c,-1] /= ptcld[r,c,-1].max()
+
+        return points
+    
+        
         
         
     
@@ -140,46 +192,78 @@ class dataLoader(Dataset):
         
         sample = self.data[key]
 
-        trainImgFilename = sample['imageFP']
-        trainProjectedPC = sample['deCalibDataFP']
-        gndTruthPC = sample['groundTruthDataFP']
-        transfromRT = np.asarray(sample['transformationMat'])
-        projectMat = np.asarray(sample['projectionMat'])
-                
-        #__, __, srcClrImg = self.readimgfromfilePIL(trainImgFilename, self.colorImageHeight, self.colorImageWidth)
-        #__, __, srcClrImg = self.readimgfromfilePIL(trainImgFilename, self.colorImageHeight)
+        trainImgFilename = sample['leftImageFP']
+        pointCldFilename = sample['pointCldFP']
+        
+        if  sample['dataset'] == "kitti":
+            pointcloud = np.fromfile(pointCldFilename, dtype=np.float32).reshape(-1, 4)
+        elif sample['dataset'] == "nuscenes":
+            pointcloud = LidarPointCloud.from_file(pointCldFilename)
+        
+        alignTransMat = np.asarray(sample['alignTransMat'])
+        misAlignTransMat = np.asarray(sample['deAlignTransMat'])
+        
+        projectMat = np.asarray(sample['leftProjMat'])
+
         __, __, srcClrImg = self.readimgfromfilePIL(trainImgFilename)
         colorImage = self.imgTensorPreProc(np.array(srcClrImg, dtype=np.float32)/255)
 
-        trainPointCloud = self.readProjectionDataMemmap(trainProjectedPC)
-        trainPointCloud = self.normalizePtCld(trainPointCloud)
-        trainPointCloud = self.ptCldPerProc(np.float32(trainPointCloud))
+        # get projection
+        if  sample['dataset'] == "kitti":
+            [__,pointcloudproj,intensityproj,__] = range_projection(pointcloud)
+            
+        elif sample['dataset'] == "nuscenes":
+            
+            # Velodyne HDL32E Specifications:
+            #   Beams: 32
+            #   FOV: +10 to -30
+            #   No of points in one line: 1080
+            #   Usable distance: 70m +/- 2cm
+            [__,pointcloudproj,intensityproj,__] = range_projection(pointcloud, fov_up=10, fov_down=-30, proj_H=32,
+                                                                    proj_W=1080, max_range=70)
+            
+        # combine intensity and pointcloud
+        combinedPtCld = np.concatenate((pointcloudproj,np.expand_dims(intensityproj,2)),axis=2)
+        
+        
+        # Combine alignment and misalignment transforms 
+        totalTransform = np.matmul(misAlignTransMat, alignTransMat)
+            
+        normPtCld = self.normalizePtCld(combinedPtCld)
 
-        goundTruthPointCloud = self.readProjectionDataMemmap(gndTruthPC)
-        goundTruthPointCloud = self.normalizePtCld(goundTruthPointCloud)
-        goundTruthPointCloud = self.ptCldPerProc(np.float32(goundTruthPointCloud))
+        
+        # Apply the transformation
+        trainPointCloud = np.ones([normPtCld.shape[0],normPtCld.shape[1],5], dtype=np.float32)
+        trainPointCloud[:,:,:3] = applyTransformation(normPtCld[:,:,:3],totalTransform)
+        trainPointCloud[:,:,3] = intensityproj
+        trainPointCloud[:,:,4] = normPtCld[:,:,4]
+        trainPointCloud = np.moveaxis(trainPointCloud,2,0)
+        
 
-        if _debug == True:
-            ## Verification of range image
-            # display range image from transformed pointcloud and GT point cloud
-            rangeTransformed = np.linalg.norm(trainPointCloud[:,:,:3], 2, axis=2)
-            rangeTransformed = rangeTransformed * (255/rangeTransformed.max())
-            Image.fromarray(rangeTransformed.astype(np.uint8)).save('distortedPCRange.png')
+
+        
+        # Raw pointcloud
+        rawPointCloud = np.ones([normPtCld.shape[0],normPtCld.shape[1],5], dtype=np.float32)
+        rawPointCloud[:,:,:3] = normPtCld[:,:,:3]
+        rawPointCloud[:,:,3] = intensityproj
+        rawPointCloud[:,:,4] = normPtCld[:,:,4]
+        rawPointCloud = np.moveaxis(rawPointCloud,2,0)
+        
+        
+        
+        if _debug:
             
-            rangeGT = np.linalg.norm(goundTruthPointCloud[:,:,:3], 2, axis=2)
-            rangeGT[rangeGT<0] = 0
-            rangeGT = rangeGT * (255/rangeTransformed.max())
-            Image.fromarray(rangeGT.astype(np.uint8)).save('groundTruthPCRange.png')
+            renderLiDARImageOverLap(np.moveaxis(rawPointCloud,0,2)[:,:,:3].reshape(-1,3).transpose(), srcClrImg, 
+                                    alignTransMat, projectMat,np.eye(4), "testoverlapKitti.png" )
             
-            intensityTransformed = trainPointCloud[:,:,-1]
-            intensityTransformed[intensityTransformed < 0 ] = 0
-            intensityTransformed = intensityTransformed *255
-            Image.fromarray(intensityTransformed.astype(np.uint8)).save('distortedPCIntensity.png')
+            pointsGT = applyTransformation(np.moveaxis(rawPointCloud,0,2)[:,:,:3],alignTransMat)
+            pointsTrain = applyTransformation(pointsGT, misAlignTransMat)
+            trainPointCloud = np.moveaxis(trainPointCloud,0,2)
+            np.linalg.norm(pointsTrain.reshape(-1,3)- trainPointCloud.reshape(-1,4)[:,:3],ord=2,axis=1)
             
+            print("Breakpoint")
             
-            #colormap = plt.get_cmap('rainbow')
-            
-            
+    
         #getItemEndTime = time.time()
         #print(f"total timeElapsed={getItemEndTime - getItemStartTime}, \
         #        time to fetch color image={getcolorEndTime - getcolorStartTime}, \
@@ -189,4 +273,4 @@ class dataLoader(Dataset):
         #        time to fetch 2nd PC MemMap= {getgtpointsmemMapEndTime - getgtpointsEndTime}")
 
 
-        return(colorImage, trainPointCloud[:4,:,:], goundTruthPointCloud[:4,:,:], np.float32(transfromRT), np.float32(projectMat))
+        return(colorImage, trainPointCloud, rawPointCloud, np.float32(misAlignTransMat), np.float32(alignTransMat), np.float32(projectMat))

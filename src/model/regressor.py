@@ -47,6 +47,8 @@ class rotRegression(nn.Module):
         self.tanH = nn.Tanh()
         self.avgPooling = nn.AdaptiveAvgPool3d((10,4,1))
         
+        self.scale = 10
+
     def forward(self, x):
         x = self.conv1(x)
         x = self.batchNorm1(x)
@@ -57,5 +59,8 @@ class rotRegression(nn.Module):
         x = torch.flatten(x,start_dim=1)
         x = self.fc(x)
         x = self.tanH(x)
+        
+        # Scale the tensor
+        x = x * self.scale
         
         return(x)

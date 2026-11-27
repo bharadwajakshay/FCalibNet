@@ -390,7 +390,6 @@ def applyTransformationOnTensor(ptCloud, transform):
     transformed_points = torch.bmm(rot, ptCloud)
     
     for axis in range(3):
-        translation = transform[:,axis,3].repeat((1,transformed_points.shape[-1]))
         transformed_points[:,axis,:] = transformed_points[:,axis,:] + transform[:,axis,3].unsqueeze(dim=1)
         
     if organizedPtCld:

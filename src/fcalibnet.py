@@ -15,6 +15,8 @@ import config
 import logging
 import csv
 
+from common.tensorTools import applyTransformationOnTensor
+
 # Get current system
 programStartTime = datetime.now()
 
@@ -40,8 +42,12 @@ lossLogDir = os.path.join(config.logDir,'loss','-'.join((config.name,str(program
 if not os.path.exists(lossLogDir):
     os.makedirs(lossLogDir)
 
+# Optimization and debug parameters
+
 # torch.autograd.set_detect_anomaly(True)
-torch.backends.cudnn.benchmark = True
+# Makes optimized training by finding the best algorithm
+# torch.backends.cudnn.benchmark = True
+# torch.cuda.set_sync_debug_mode('warn')
 
 from model.loss import getLoss
 
@@ -160,19 +166,19 @@ def main():
 
 
     logging.info(f"Loading dataloader. Datafile: {config.datasetFile}")
-    trainingData = dataLoader(config.datasetFile, arch=config.architecture, mode='train', device=device, reducedList=True if _testdata else False)
-    validationData = dataLoader(config.datasetFile, arch=config.architecture, mode='test', device=device, reducedList=True if _testdata else False) 
+    trainingData = dataLoader(config.datasetFile, arch=config.architecture, mode='train', reducedList=True if _testdata else False, overfit=True if config.overfitData else False)
+    validationData = dataLoader(config.datasetFile, arch=config.architecture, mode='test', reducedList=True if _testdata else False, overfit=True if config.overfitData else False) 
     trainingDataLoader = torch.utils.data.DataLoader(trainingData,
                                                      batch_size=config.training['batchSize'],
                                                      shuffle=True,
-                                                     num_workers=5,
+                                                     num_workers=1,
                                                      drop_last=True,
                                                      pin_memory=True)
     
     validatingDataLoader = torch.utils.data.DataLoader(validationData,
                                                      batch_size=config.training['batchSize'],
                                                      shuffle=True,
-                                                     num_workers=5,
+                                                     num_workers=10,
                                                      drop_last=True,
                                                      pin_memory=True)
 
@@ -209,14 +215,18 @@ def main():
         for dataBatch, data in tqdm(enumerate(trainingDataLoader,0),total=len(trainingDataLoader)):
             optimizer.zero_grad(set_to_none=True)
             
-            colorImage, lidarImage, gtLidarImage, gtTransfrom, projectionMat = data
+            colorImage, lidarImage, lidarImageRaw, gtTransfrom, initAlignTransform, projectionMat = data
 
             colorImage = colorImage.to(device)
             lidarImage = lidarImage.to(device)
-            
+            initAlignTransform = initAlignTransform.to(device)
+            gtTransfrom = gtTransfrom.to(device)
+            lidarImageRaw = lidarImageRaw.to(device)
+
             [predRot, predTrans] = model(colorImage, lidarImage)
 
-            lossVal = loss([predRot, predTrans], colorImage, lidarImage, gtLidarImage, gtTransfrom, projectionMat)
+            lossVal = loss([predRot, predTrans], colorImage, lidarImage, lidarImageRaw, 
+                           gtTransfrom, initAlignTransform, projectionMat)
 
             lossVal.backward()
 

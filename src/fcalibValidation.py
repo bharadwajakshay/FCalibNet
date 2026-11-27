@@ -18,13 +18,18 @@ def valitation(model, dataLoader, device):
     
     for dataBatch, data in tqdm(enumerate(dataLoader,0),total=len(dataLoader)):
         
-        colorImage, lidarImage, gtLidarImage, gtTransfrom, projectionMat = data
+        colorImage, lidarImage, rawLidarImage, gtTransfrom, initAlignTransform, projectionMat = data
         colorImage = colorImage.to(device)
         lidarImage = lidarImage.to(device)
-        gtLidarImage = gtLidarImage.to(device)
+        rawLidarImage = rawLidarImage.to(device)
         projectionMat = projectionMat.to(device)
         gtTransfrom = gtTransfrom.to(device)
+        initAlignTransform = initAlignTransform.to(device)
         [predRot, predTrans] = model(colorImage, lidarImage)
+
+   
+        # Align the points raw
+        gtLidarImage = tensorTools.applyTransformationOnTensor(rawLidarImage[:,:3,:,:].moveaxis(1,3),initAlignTransform)
         
         predRotMat = tensorTools.quaternion_to_matrix(predRot)
         
@@ -36,8 +41,8 @@ def valitation(model, dataLoader, device):
         
         # Eucledian distance
         invTransformMat = tensorTools.calculateInvRTTensorWhole(predictedTR)
-        transformedPoints = tensorTools.applyTransformationOnTensor(lidarImage[:,:3,:,:].transpose(1,3), invTransformMat)
-        eucledeanDist = torch.norm(gtLidarImage.transpose(1,3)[:,:,:,:3]-transformedPoints.to(gtLidarImage.device),2,dim=3)
+        transformedPoints = tensorTools.applyTransformationOnTensor(lidarImage[:,:3,:,:].moveaxis(1,3), invTransformMat)
+        eucledeanDist = torch.norm(gtLidarImage-transformedPoints.to(gtLidarImage.device),2,dim=3)
         
         # get angular error 
         

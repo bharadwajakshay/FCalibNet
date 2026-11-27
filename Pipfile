@@ -18,6 +18,7 @@ open3d = "*"
 torchsummary = "*"
 torchinfo = "*"
 torch-tb-profiler = "*"
+scikit-learn = "*"
 
 [dev-packages]
 

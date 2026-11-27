@@ -24,7 +24,7 @@ class fCalibNet(nn.Module):
         
             self.lidarEfficientNet = torchvision.models.resnet50()
             # Replace the 1st layer to accept 4 channels
-            self.lidarEfficientNet.conv1 = nn.Conv2d(4, 64, kernel_size=(7,7), stride=(2,2), padding=(3,3), bias=False)
+            self.lidarEfficientNet.conv1 = nn.Conv2d(5, 64, kernel_size=(7,7), stride=(2,2), padding=(3,3), bias=False)
 
             self.lidarEfficientNet = torch.nn.Sequential(OrderedDict([*(list(self.lidarEfficientNet.named_children())[:-2])]))
         
@@ -39,7 +39,7 @@ class fCalibNet(nn.Module):
         
             self.lidarEfficientNet = torchvision.models.swin_v2_t()
             # Replace the 1st layer to accept 4 channels
-            self.lidarEfficientNet.features[0][0] = nn.Conv2d(4, 96, kernel_size=(4,4), stride=(4,4))
+            self.lidarEfficientNet.features[0][0] = nn.Conv2d(5, 96, kernel_size=(4,4), stride=(4,4))
 
             self.lidarEfficientNet = torch.nn.Sequential(OrderedDict([*(list(self.lidarEfficientNet.named_children())[:-3])]))
         
