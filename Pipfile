@@ -22,6 +22,8 @@ scikit-learn = "*"
 mmdet3d = "*"
 mmcv = "*"
 mmdet = "*"
+spconv-cu120 = "*"
+apex = "*"
 
 [dev-packages]
 

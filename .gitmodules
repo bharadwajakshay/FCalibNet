@@ -4,3 +4,6 @@
 [submodule "src/external/UNet3D"]
 	path = src/external/UNet3D
 	url = git@github.com:bharadwajakshay/pytorch-3dunet.git
+[submodule "src/external/PillarNet"]
+	path = src/external/PillarNet
+	url = https://github.com/VISION-SJTU/PillarNet-LTS.git
