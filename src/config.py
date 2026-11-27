@@ -1,5 +1,5 @@
 import os
-name = "FCalib_w_SWIN_CA"
+name = "FCalib_w_RESNET_n_Crossattention"
 mode = "Train" # Train / # Evaluate
 datasetFile = "/mnt/data/kitti/kitti_60_4/calibData.json"
 checkpointDir = os.path.join(os.getcwd(), 'checkpoints')
@@ -8,7 +8,6 @@ DDPT = False # Distributed Data Parallel Training
 DPT = False # Data Parallel Training
 modelParallel = False # Need this for Unet3D
 optimizer = "Adam" # 'Adam'/"SGD"
-architecture = 'resnet' # options 'swin' / 'resnet'
 run_profiler = False
 use_TestData = False
 overfitData = True

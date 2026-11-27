@@ -14,12 +14,12 @@ from dataLoaderUtils import range_projection, applyTransformation, renderLiDARIm
 
 
 
-_debug = True
+_debug = False
 
 
 
 class dataLoader(Dataset):
-    def __init__ (self, filename, arch='resnet',
+    def __init__ (self, filename,
                         mode='train', reducedList = False, overfit=False):
         logging.info(f"initializing data loader.")
 
@@ -28,14 +28,8 @@ class dataLoader(Dataset):
         with open(self.datafile,'r') as jsonFile:
             self.data = json.load(jsonFile)
             
-        self.arch = arch
-
-        if self.arch == 'resnet':
-            self.colorImageHeight = 224
-            self.colorImageWidth = 740
-        elif self.arch == 'swin':
-            self.colorImageHeight = 256
-            self.colorImageWidth = 845
+        self.colorImageHeight = 224
+        self.colorImageWidth = 740
 
         if not reducedList:
             trainIdx = int(len(self.data)*0.8)

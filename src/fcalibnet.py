@@ -65,7 +65,7 @@ def main():
     torch.cuda.empty_cache()
 
     #define your model here 
-    model = fCalibNet(config.architecture)
+    model = fCalibNet()
 
     if torch.cuda.is_available():
         device = 'cuda'
@@ -166,8 +166,8 @@ def main():
 
 
     logging.info(f"Loading dataloader. Datafile: {config.datasetFile}")
-    trainingData = dataLoader(config.datasetFile, arch=config.architecture, mode='train', reducedList=True if _testdata else False, overfit=True if config.overfitData else False)
-    validationData = dataLoader(config.datasetFile, arch=config.architecture, mode='test', reducedList=True if _testdata else False, overfit=True if config.overfitData else False) 
+    trainingData = dataLoader(config.datasetFile, mode='train', reducedList=True if _testdata else False, overfit=True if config.overfitData else False)
+    validationData = dataLoader(config.datasetFile, mode='test', reducedList=True if _testdata else False, overfit=True if config.overfitData else False) 
     trainingDataLoader = torch.utils.data.DataLoader(trainingData,
                                                      batch_size=config.training['batchSize'],
                                                      shuffle=True,
