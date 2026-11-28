@@ -1,0 +1,45 @@
+# Usage from the repo root (or use the Makefile shortcuts):
+#   docker compose -f docker/docker-compose.yml build
+#   docker compose -f docker/docker-compose.yml run --rm fcalibnet                                   # train
+#   docker compose -f docker/docker-compose.yml run --rm fcalibnet bash                              # shell
+#   docker compose -f docker/docker-compose.yml run --rm fcalibnet python src/dataprep/src/dataindex.py -d kitti -p kitti
+#   docker compose -f docker/docker-compose.yml run --rm fcalibnet python src/dataprep/tests/verifyIndex.py
+#
+# Settings (shell environment, or a .env file in this docker/ folder):
+#   DATASET_ROOT  host folder holding the datasets (default /mnt/data), mounted at /datasets.
+#                 dataIndex.json stores paths relative to it, so the same index works wherever
+#                 the datasets live. A relative path is taken relative to this docker/ folder;
+#                 the Makefile converts it from the folder you run make in.
+#   HOST_UID / HOST_GID  user that owns files written to the repo (default 1000:1000)
+#   CUDA_VISIBLE_DEVICES pass with -e to pick GPUs, e.g. -e CUDA_VISIBLE_DEVICES=0
+
+name: fcalibnet
+
+services:
+  fcalibnet:
+    build:
+      context: ..                 # repo root
+      dockerfile: docker/Dockerfile
+    image: bharadwajakshay/fcalibnet:latest
+    working_dir: /workspace
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    ipc: host                     # DataLoader workers share batches through /dev/shm
+    environment:
+      HOME: /tmp
+      TORCH_HOME: /workspace/.cache/torch     # pretrained ResNet weights, kept between runs
+      MPLCONFIGDIR: /tmp/matplotlib
+      FCALIB_DATA_ROOT: /datasets             # index paths are relative to this
+    volumes:
+      - ..:/workspace             # code, data/, checkpoints/, logs/
+      - type: bind
+        source: ${DATASET_ROOT:-/mnt/data}
+        target: /datasets
+        bind:
+          create_host_path: false # fail on a wrong DATASET_ROOT instead of creating an empty root-owned folder
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

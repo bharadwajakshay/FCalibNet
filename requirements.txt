@@ -1,0 +1,15 @@
+# Python packages for FCalibNet. torch 2.1.0 / torchvision 0.16.0 come with the
+# pytorch/pytorch base image in docker/Dockerfile; they are pinned there, not here.
+numpy<2                 # torch 2.1 is built against NumPy 1.x
+scipy
+scikit-learn
+scikit-image            # pytorch3dunet
+joblib
+h5py                    # pytorch3dunet
+pyyaml                  # pytorch3dunet
+matplotlib
+opencv-python-headless
+tqdm
+torchinfo
+torch-tb-profiler
+tensorboard

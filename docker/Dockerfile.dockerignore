@@ -1,0 +1,17 @@
+.git
+**/.git
+.vscode
+.cache
+data
+checkpoints
+logs
+src/logs
+*.log
+*.csv
+**/__pycache__
+**/*.pyc
+**/build
+**/*.egg-info
+apptainer/*.sif
+apptainer/*.tar
+*.sif

@@ -175,3 +175,9 @@ Pipfile.lock
 
 # log dir
 logs/
+# Dataset index (machine-specific paths) and extracted data
+data/*
+!data/.gitkeep
+.cache/
+apptainer/*.sif
+apptainer/*.tar

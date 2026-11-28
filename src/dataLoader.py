@@ -1,3 +1,4 @@
+import os
 import numpy as np
 # Moving from PIL to opnvCV as PIL is much slower
 # from PIL import Image
@@ -9,7 +10,6 @@ import time
 import logging
 import torch
 from torchvision import transforms
-from nuscenes.utils.data_classes import LidarPointCloud
 from dataLoaderUtils import range_projection, applyTransformation, renderLiDARImageOverLap
 
 
@@ -26,11 +26,46 @@ class dataLoader(Dataset):
         self.datafile = filename
     
         with open(self.datafile,'r') as jsonFile:
-            self.data = json.load(jsonFile)
-            
+            index = json.load(jsonFile)
+        # Index from dataprep/src/dataindex.py: {'meta': ..., 'samples': [...]}; older files are a plain list
+        self.data = index['samples'] if isinstance(index, dict) else index
+        # Relative file paths in the index are joined with the data root: $FCALIB_DATA_ROOT
+        # (/datasets in Docker / Apptainer), else the root the index was built from
+        meta = index.get('meta', {}) if isinstance(index, dict) else {}
+        self.dataRoot = os.environ.get('FCALIB_DATA_ROOT') or meta.get('dataRoot', '')
+
         self.colorImageHeight = 224
         self.colorImageWidth = 740
 
+        if self.data and 'split' in self.data[0]:
+            # 'train' / 'val' / 'test' select a split ('evaluate' = 'test'); 'whole' keeps everything
+            split = {'evaluate': 'test'}.get(mode, mode)
+            if split != 'whole':
+                self.data = [sample for sample in self.data if sample['split'] == split]
+            if reducedList:
+                self.data = self.data[:300 if split == 'train' else 200]
+            elif overfit and split == 'train':
+                self.data = self.data[:10000]
+        else:
+            self.legacySplit(mode, reducedList, overfit)
+
+        # Define preprocessing Pipeline
+        self.imgTensorPreProc = transforms.Compose([
+            transforms.ToTensor(),
+            transforms.Resize((self.colorImageHeight,self.colorImageWidth),antialias=None),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
+        
+        self.ptCldPerProc =  transforms.Compose([transforms.ToTensor()])
+
+        logging.info(f"Dataloader details.\n \
+                     \t Filename:{filename}\n \
+                     \t Data root:{self.dataRoot}\n \
+                     \t Image Dimensions: {self.colorImageHeight}x{self.colorImageWidth}\n \
+                     \t Mode: {mode}\n \
+                     \t Data Length: {len(self.data)}")
+
+    def legacySplit(self, mode, reducedList, overfit):
+        # Older index files have no split field: split by position in the list
         if not reducedList:
             trainIdx = int(len(self.data)*0.8)
         else:
@@ -44,32 +79,17 @@ class dataLoader(Dataset):
         if overfit and not reducedList:
             trainIdx = 10000
 
-
         if mode =='train':
             self.data = self.data[:trainIdx]
-           
-        if mode =='test':
+
+        if mode in ('test', 'val'):
             if overfit and not reducedList:
                 trainIdx = int(len(self.data)*0.8)
-                
+
             self.data = self.data[trainIdx:testIdx]
-       
+
         if mode =='evaluate':
             self.data = self.data[testIdx:]
-            
-        # Define preprocessing Pipeline
-        self.imgTensorPreProc = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Resize((self.colorImageHeight,self.colorImageWidth),antialias=None),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
-        
-        self.ptCldPerProc =  transforms.Compose([transforms.ToTensor()])
-
-        logging.info(f"Dataloader details.\n \
-                     \t Filename:{filename}\n \
-                     \t Image Dimensions: {self.colorImageHeight}x{self.colorImageWidth}\n \
-                     \t Mode: {mode}\n \
-                     \t Data Length: {len(self.data)}")
 
     def __len__(self):
         return(len(self.data))
@@ -185,13 +205,11 @@ class dataLoader(Dataset):
         
         sample = self.data[key]
 
-        trainImgFilename = sample['leftImageFP']
-        pointCldFilename = sample['pointCldFP']
+        trainImgFilename = os.path.join(self.dataRoot, sample['leftImageFP'])
+        pointCldFilename = os.path.join(self.dataRoot, sample['pointCldFP'])
         
-        if  sample['dataset'] == "kitti":
-            pointcloud = np.fromfile(pointCldFilename, dtype=np.float32).reshape(-1, 4)
-        elif sample['dataset'] == "nuscenes":
-            pointcloud = LidarPointCloud.from_file(pointCldFilename)
+        # x, y, z, intensity (nuScenes / Lyft files carry a 5th ring-index value)
+        pointcloud = np.fromfile(pointCldFilename, dtype=np.float32).reshape(-1, sample.get('ptCldDims', 4))[:, :4]
         
         alignTransMat = np.asarray(sample['alignTransMat'])
         misAlignTransMat = np.asarray(sample['deAlignTransMat'])
@@ -201,20 +219,14 @@ class dataLoader(Dataset):
         __, __, srcClrImg = self.readimgfromfilePIL(trainImgFilename)
         colorImage = self.imgTensorPreProc(np.array(srcClrImg, dtype=np.float32)/255)
 
-        # get projection
-        if  sample['dataset'] == "kitti":
-            [__,pointcloudproj,intensityproj,__] = range_projection(pointcloud)
-            
-        elif sample['dataset'] == "nuscenes":
-            
-            # Velodyne HDL32E Specifications:
-            #   Beams: 32
-            #   FOV: +10 to -30
-            #   No of points in one line: 1080
-            #   Usable distance: 70m +/- 2cm
-            [__,pointcloudproj,intensityproj,__] = range_projection(pointcloud, fov_up=10, fov_down=-30, proj_H=32,
-                                                                    proj_W=1080, max_range=70)
-            
+        # get projection. Every dataset is projected to the same 64x900 grid so batches can mix
+        # datasets; the vertical field of view comes from each dataset's LiDAR (defaults: KITTI HDL-64E)
+        lidar = sample.get('lidar', {})
+        [__,pointcloudproj,intensityproj,__] = range_projection(pointcloud,
+                                                                fov_up=lidar.get('fovUp', 3.0),
+                                                                fov_down=lidar.get('fovDown', -24.8),
+                                                                max_range=lidar.get('maxRange', 80))
+
         # combine intensity and pointcloud
         combinedPtCld = np.concatenate((pointcloudproj,np.expand_dims(intensityproj,2)),axis=2)
         

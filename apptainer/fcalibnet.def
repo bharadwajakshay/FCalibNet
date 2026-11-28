@@ -1,0 +1,41 @@
+# Apptainer image for FCalibNet; mirrors docker/Dockerfile so it can be built on a
+# cluster without Docker. Build from the repo root (apptainer/run.sh build does this):
+#   apptainer build --fakeroot apptainer/fcalibnet.sif apptainer/fcalibnet.def
+# The code is not baked in: run.sh binds the repo to /workspace at run time.
+# Waymo support (TensorFlow) is only in the Docker image built with INSTALL_WAYMO=true;
+# convert that one with `run.sh build archive` instead.
+
+Bootstrap: docker
+From: pytorch/pytorch:2.1.0-cuda12.1-cudnn8-devel
+
+%files
+    requirements.txt /opt/fcalibnet/requirements.txt
+    src/external/Chamfer3D /opt/fcalibnet/build/Chamfer3D
+    src/external/UNet3D /opt/fcalibnet/build/UNet3D
+
+%environment
+    export PYTHONUNBUFFERED=1
+    # keep packages from ~/.local on the host out of the container
+    export PYTHONNOUSERSITE=1
+    export TORCH_CUDA_ARCH_LIST="5.2;6.1;7.0;7.5;8.0;8.6+PTX"
+
+%post
+    export DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+    apt-get update
+    apt-get install -y --no-install-recommends git libgl1 libglib2.0-0
+    rm -rf /var/lib/apt/lists/*
+
+    pip install -r /opt/fcalibnet/requirements.txt
+
+    # CUDA extensions for Maxwell (5.2), Pascal (6.1) and newer GPUs; no GPU needed to compile
+    export TORCH_CUDA_ARCH_LIST="5.2;6.1;7.0;7.5;8.0;8.6+PTX"
+    pip install --no-build-isolation /opt/fcalibnet/build/Chamfer3D
+    pip install --no-deps /opt/fcalibnet/build/UNet3D
+    rm -rf /opt/fcalibnet/build
+
+%runscript
+    cd /workspace
+    exec python src/fcalibnet.py "$@"
+
+%labels
+    Description FCalibNet LiDAR-camera calibration (PyTorch 2.1, CUDA 12.1)

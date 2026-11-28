@@ -1,7 +1,8 @@
 import os
 name = "FCalib_w_RESNET_n_Crossattention"
 mode = "Train" # Train / # Evaluate
-datasetFile = "/mnt/data/kitti/kitti_60_4/calibData.json"
+# Index built by src/dataprep/src/dataindex.py (default output: <repo>/data/dataIndex.json)
+datasetFile = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'dataIndex.json')
 checkpointDir = os.path.join(os.getcwd(), 'checkpoints')
 logDir = os.path.join(os.getcwd(),'logs')
 DDPT = False # Distributed Data Parallel Training
