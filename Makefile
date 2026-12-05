@@ -7,7 +7,7 @@ DATASET_DIR := $(abspath $(DATASET_ROOT))
 COMPOSE = HOST_UID=$(shell id -u) HOST_GID=$(shell id -g) DATASET_ROOT=$(DATASET_DIR) docker compose -f docker/docker-compose.yml
 RUN     = $(COMPOSE) run --rm fcalibnet
 
-.PHONY: build train shell index verify clean
+.PHONY: build train shell index verify validate ablation clean
 
 build:
 	$(COMPOSE) build
@@ -25,6 +25,14 @@ index:
 # make verify ARGS="-n 3 --decalib"
 verify:
 	$(RUN) python src/dataprep/tests/verifyIndex.py $(ARGS)
+
+# make validate ARGS="--passes 3 --checkpoint checkpoints/arc/<name>.pth --num-vis 10"   (default: best *Inference.pth, 3 passes)
+validate:
+	$(RUN) python validation/validate.py $(ARGS)
+
+# make ablation ARGS="--modes none shuffle zero --max-samples 1000"   (camera-image ablation, one pass per mode)
+ablation:
+	$(RUN) python validation/ablation.py $(ARGS)
 
 clean:
 	$(COMPOSE) down --remove-orphans

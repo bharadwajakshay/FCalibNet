@@ -181,3 +181,6 @@ data/*
 .cache/
 apptainer/*.sif
 apptainer/*.tar
+
+# Output of validation/validate.py and validation/ablation.py
+validation/results/
