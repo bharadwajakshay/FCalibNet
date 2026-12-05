@@ -44,6 +44,10 @@ training = dict(
     loadFromCheckpoint = False,
     momentum = 0.9
 )
+# Pretrained camera backbone (ResNet50): frozen at first, trained from this epoch on (None = always frozen),
+# with its own learning rate. Its BatchNorm statistics stay fixed throughout.
+unfreezeImageEpoch = 25
+imageBackboneLR = 1e-4
 # DataLoader worker processes, used for both the training and the validation loader
 numWorkers = 12
 chkPointFileName = '2024_2_3_21:18_ED_2.0538178968429563.pth'

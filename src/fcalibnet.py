@@ -96,6 +96,20 @@ def bestSavedDistance():
     return best
 
 
+def imageBackboneTrainable(epoch):
+    # The pretrained camera backbone is trained from config.unfreezeImageEpoch on (None: never)
+    return config.unfreezeImageEpoch is not None and epoch >= config.unfreezeImageEpoch
+
+
+def setImageBackboneTrainable(rawModel, optimizer, trainable):
+    for params in rawModel.colorEfficientNet.parameters():
+        params.requires_grad = trainable
+    if optimizer is not None:
+        for group in optimizer.param_groups:
+            if group.get('name') == 'imageBackbone':
+                group['lr'] = config.imageBackboneLR if trainable else 0.0
+
+
 def numWorkersPerProcess(worldSize):
     # Cap config.numWorkers so all processes' workers fit on the CPUs this job was given (Slurm -c)
     try:
@@ -185,10 +199,10 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
     if distributed and isMain:
         dist.barrier()
 
-    # Freeze the color backbone (pretrained weights). This has to happen before DDP wraps the model:
-    # DDP only synchronizes the parameters that require gradients when it is created.
-    for params in model.colorEfficientNet.parameters():
-        params.requires_grad = False
+    # Freeze the color backbone (pretrained weights) until config.unfreezeImageEpoch. This has to be set
+    # before DDP wraps the model: DDP only synchronizes the parameters that require gradients when it is
+    # created, so unfreezing later re-creates the DDP wrapper (see the epoch loop).
+    setImageBackboneTrainable(model, None, False)
 
     # Load the checkpoint into the plain model, before any wrapping, so the state-dict keys match
     logging.info("Checking if training needs to resume from checkpoint")
@@ -208,6 +222,11 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             logging.error("Unable to find checkpoint. Proceeding without loading the weights. Training from epoch 0 ")
     else:
         logging.info("No checkpoint to resume from. Training from scratch.")
+
+    if imageBackboneTrainable(startEpoch):
+        # Resuming past the unfreeze epoch: the backbone is trained from the start of this run
+        setImageBackboneTrainable(model, None, True)
+        logging.info(f"Epoch {startEpoch} >= {config.unfreezeImageEpoch}: training the camera backbone")
 
     if startEpoch >= config.training['epoch']:
         logging.info(f"Checkpoint is already at the last epoch ({config.training['epoch']}). Nothing to train.")
@@ -242,7 +261,15 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
 
     loss = getLoss(device=device).to(device)
 
-    trainableParams = [p for p in model.parameters() if p.requires_grad]
+    # Two parameter groups: the network, and the pretrained camera backbone with its own learning rate.
+    # The backbone is in the optimizer from the start with lr 0 while frozen (no gradients, so no
+    # updates), which keeps the optimizer and scheduler state the same before and after unfreezing.
+    backboneIds = {id(p) for p in rawModel.colorEfficientNet.parameters()}
+    backboneLR = config.imageBackboneLR if imageBackboneTrainable(startEpoch) else 0.0
+    trainableParams = [
+        {'params': [p for p in rawModel.parameters() if id(p) not in backboneIds], 'name': 'network'},
+        {'params': list(rawModel.colorEfficientNet.parameters()), 'name': 'imageBackbone', 'lr': backboneLR},
+    ]
 
     # Setup optimizer
     if config.optimizer == 'Adam':
@@ -350,10 +377,27 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
     meanLossArray = []
     for epochs in range(startEpoch,config.training['epoch']):
         epochStartTime = time.time()
+
+        if imageBackboneTrainable(epochs) and not imageBackboneTrainable(epochs - 1) and epochs > startEpoch:
+            # Unfreeze the camera backbone to learn alignment features. Its parameters did not require
+            # gradients when DDP was created, so DDP would not average their gradients across GPUs:
+            # wrap the model again (this also re-broadcasts the weights from rank 0, all still identical).
+            setImageBackboneTrainable(rawModel, optimizer, True)
+            if distributed:
+                # Release the old wrapper (and its gradient hooks) before wrapping again
+                del model
+                model = DDP(rawModel, device_ids=[localRank], output_device=localRank)
+            msg = f"Epoch {epochs}: unfreezing the camera backbone (learning rate {config.imageBackboneLR})"
+            logging.info(msg)
+            if isMain:
+                print(msg)
+
+        lrs = ', '.join(f"{g.get('name', i)} {g['lr']:g}" for i, g in enumerate(optimizer.param_groups))
         logging.info(f"Training details:\n \
                      \t Epoch: {epochs}\n \
                      \t Batch Size: {perGPUBatch*worldSize} ({perGPUBatch} per GPU x {worldSize})\n \
-                     \t Learning Rate:{optimizer.param_groups[0]['lr']}")
+                     \t Learning Rate: {lrs}\n \
+                     \t Camera backbone: {'training' if imageBackboneTrainable(epochs) else 'frozen'}")
 
         if trainSampler is not None:
             # Different shuffle every epoch, identical on all ranks
@@ -361,7 +405,8 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
 
         # put model in training mode
         model.train()
-        # Keep the frozen, pretrained color backbone in eval mode (fixed BatchNorm statistics)
+        # Keep the pretrained color backbone's BatchNorm statistics fixed (eval mode), also once its
+        # weights are trained: they come from ImageNet and the per-GPU batches are small
         rawModel.colorEfficientNet.eval()
 
         if _profile:
