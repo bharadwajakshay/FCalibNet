@@ -310,7 +310,9 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
 
     logging.info(f"Loading dataloader. Datafile: {config.datasetFile}")
     trainingData = dataLoader(config.datasetFile, mode='train', reducedList=True if _testdata else False, overfit=True if config.overfitData else False)
-    validationData = dataLoader(config.datasetFile, mode='val', reducedList=True if _testdata else False, overfit=True if config.overfitData else False)
+    valFile = config.valDatasetFile if os.path.isfile(config.valDatasetFile) else config.datasetFile
+    logging.info(f"Validation datafile: {valFile}")
+    validationData = dataLoader(valFile, mode='val', reducedList=True if _testdata else False, overfit=True if config.overfitData else False)
 
     # Each process sees a different shard of the data; the sampler does the shuffling
     trainSampler = DistributedSampler(trainingData, shuffle=True, drop_last=True) if distributed else None

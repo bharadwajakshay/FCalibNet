@@ -3,6 +3,9 @@ name = "FCalib_w_RESNET_n_Crossattention"
 mode = "Train" # Train / # Evaluate
 # Index built by src/dataprep/src/dataindex.py (default output: <repo>/data/dataIndex.json)
 datasetFile = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'dataIndex.json')
+# Validation index built by src/dataprep/src/valset.py: KITTI image_3 frames from the sequences not in the
+# training split. When the file is missing, validation falls back to the 'val' split of datasetFile.
+valDatasetFile = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'valIndex.json')
 checkpointDir = os.path.join(os.getcwd(), 'checkpoints')
 logDir = os.path.join(os.getcwd(),'logs')
 DDPT = True # Distributed Data Parallel Training: one process per GPU when more than one GPU is visible
