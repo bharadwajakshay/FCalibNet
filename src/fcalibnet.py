@@ -68,14 +68,15 @@ def setupLogging(rank, startTime):
 def resumeCheckpointPath():
     '''
     Checkpoint to resume from, or None.
-      FCALIB_RESUME=latest   newest *Progressive.pth in config.checkpointDir (none yet: start fresh).
-                             Lets a chain of time-limited jobs continue one run.
+      FCALIB_RESUME=latest   newest <config.name>-*Progressive.pth in config.checkpointDir (none yet: start
+                             fresh). Lets a chain of time-limited jobs continue one run; checkpoints of
+                             runs with another name (another architecture) are not picked up.
       FCALIB_RESUME=<path>   that file (relative paths are taken from config.checkpointDir)
       unset                  config.training['loadFromCheckpoint'] / config.chkPointFileName
     '''
     resume = os.environ.get('FCALIB_RESUME', '').strip()
     if resume.lower() == 'latest':
-        candidates = glob.glob(os.path.join(config.checkpointDir, '*Progressive.pth'))
+        candidates = glob.glob(os.path.join(config.checkpointDir, f'{config.name}-*Progressive.pth'))
         return max(candidates, key=os.path.getmtime) if candidates else None
     if resume:
         return resume if os.path.isabs(resume) else os.path.join(config.checkpointDir, resume)

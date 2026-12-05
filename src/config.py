@@ -1,5 +1,7 @@
 import os
-name = "FCalib_w_RESNET_n_Crossattention"
+# Token cross-attention with 2D positional encoding and match offsets (model/crossAttention.py).
+# Checkpoints of the earlier FCalib_w_RESNET_n_Crossattention runs do not load into this architecture.
+name = "FCalib_w_RESNET_n_PosCrossAttention"
 mode = "Train" # Train / # Evaluate
 # Index built by src/dataprep/src/dataindex.py (default output: <repo>/data/dataIndex.json)
 datasetFile = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'dataIndex.json')
