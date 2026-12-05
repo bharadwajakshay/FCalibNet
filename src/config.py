@@ -5,13 +5,21 @@ mode = "Train" # Train / # Evaluate
 datasetFile = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'dataIndex.json')
 checkpointDir = os.path.join(os.getcwd(), 'checkpoints')
 logDir = os.path.join(os.getcwd(),'logs')
-DDPT = False # Distributed Data Parallel Training
+DDPT = True # Distributed Data Parallel Training: one process per GPU when more than one GPU is visible
+syncBatchNorm = True # With DDP: BatchNorm statistics over the whole batch instead of each GPU's share
 DPT = False # Data Parallel Training
 modelParallel = False # Need this for Unet3D
 optimizer = "Adam" # 'Adam'/"SGD"
 run_profiler = False
 use_TestData = False
-overfitData = True
+overfitData = False
+# Network input: camera image and the projected LiDAR depth image share this size
+imageHeight = 224
+imageWidth = 740
+# Points nearer than this (camera z, metres) are left out of the depth image
+minDepth = 1.0
+# LiDAR points per sample given to the loss / validation (sampled from points visible in the image)
+lossPoints = 10000
 # Scheduler  deteails 
 # ROP = Reduce on Platue
 scheduler = dict(
@@ -21,7 +29,7 @@ scheduler = dict(
     step = [30,40]
 ) 
 training = dict(
-    batchSize = 25,
+    batchSize = 66, # global batch: split across GPUs with DDP
     epoch = 50,
     learningRate = 0.001,
     beta0 = 0.9,
@@ -31,6 +39,8 @@ training = dict(
     loadFromCheckpoint = False,
     momentum = 0.9
 )
+# DataLoader worker processes, used for both the training and the validation loader
+numWorkers = 12
 chkPointFileName = '2024_2_3_21:18_ED_2.0538178968429563.pth'
 '''
     # Possible value are 

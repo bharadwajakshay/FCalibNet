@@ -392,11 +392,11 @@ def applyTransformationOnTensor(ptCloud, transform):
     for axis in range(3):
         transformed_points[:,axis,:] = transformed_points[:,axis,:] + transform[:,axis,3].unsqueeze(dim=1)
         
+    transformed_points = transformed_points.transpose(1,2)
     if organizedPtCld:
-        transformed_points = transformed_points.transpose(1,2)
-        ptCloud = transformed_points.reshape((imageSize[0], imageSize[1], imageSize[2], imageSize[3]))
+        transformed_points = transformed_points.reshape((imageSize[0], imageSize[1], imageSize[2], imageSize[3]))
 
-    return ptCloud   
+    return transformed_points
 
 def saveModelParams(model, path):
 

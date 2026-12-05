@@ -6,30 +6,31 @@ import numpy as np
 from tqdm import tqdm
 import config
 
-def valitation(model, dataLoader, device):
-    simpleDistanceSE3 = np.empty((len(dataLoader)*config.training['batchSize'],3))
-    eucledianDistance = np.empty((len(dataLoader)*config.training['batchSize'],3))
-    translation = np.empty((len(dataLoader)*config.training['batchSize'],3))
-    eulerAngle = np.empty((len(dataLoader)*config.training['batchSize'],3))
-    translationGT = np.empty((len(dataLoader)*config.training['batchSize'],3))
-    eulerAngleGT = np.empty((len(dataLoader)*config.training['batchSize'],3))
-    translationErr = np.empty((len(dataLoader)*config.training['batchSize'],3))
-    eulerAngleERR = np.empty((len(dataLoader)*config.training['batchSize'],3))
-    
-    for dataBatch, data in tqdm(enumerate(dataLoader,0),total=len(dataLoader)):
+def valitation(model, dataLoader, device, showProgress=True):
+    # The loader drops the last incomplete batch, so every batch has dataLoader.batch_size samples
+    nSamples = len(dataLoader)*dataLoader.batch_size
+    simpleDistanceSE3 = np.empty((nSamples,3))
+    eucledianDistance = np.empty((nSamples,3))
+    translation = np.empty((nSamples,3))
+    eulerAngle = np.empty((nSamples,3))
+    translationGT = np.empty((nSamples,3))
+    eulerAngleGT = np.empty((nSamples,3))
+
+    for dataBatch, data in tqdm(enumerate(dataLoader,0),total=len(dataLoader),disable=not showProgress):
         
-        colorImage, lidarImage, rawLidarImage, gtTransfrom, initAlignTransform, projectionMat = data
+        colorImage, depthImage, lidarPoints, gtTransfrom, initAlignTransform, projectionMat = data
         colorImage = colorImage.to(device)
-        lidarImage = lidarImage.to(device)
-        rawLidarImage = rawLidarImage.to(device)
+        depthImage = depthImage.to(device)
+        lidarPoints = lidarPoints.to(device)
         projectionMat = projectionMat.to(device)
         gtTransfrom = gtTransfrom.to(device)
         initAlignTransform = initAlignTransform.to(device)
-        [predRot, predTrans] = model(colorImage, lidarImage)
+        [predRot, predTrans] = model(colorImage, depthImage)
 
    
-        # Align the points raw
-        gtLidarImage = tensorTools.applyTransformationOnTensor(rawLidarImage[:,:3,:,:].moveaxis(1,3),initAlignTransform)
+        # Ground-truth aligned points and the de-calibrated points the network sees (camera frame, metres)
+        gtLidarImage = tensorTools.applyTransformationOnTensor(lidarPoints,initAlignTransform)
+        deCalibPoints = tensorTools.applyTransformationOnTensor(lidarPoints, torch.bmm(gtTransfrom, initAlignTransform))
         
         predRotMat = tensorTools.quaternion_to_matrix(predRot)
         
@@ -41,8 +42,8 @@ def valitation(model, dataLoader, device):
         
         # Eucledian distance
         invTransformMat = tensorTools.calculateInvRTTensorWhole(predictedTR)
-        transformedPoints = tensorTools.applyTransformationOnTensor(lidarImage[:,:3,:,:].moveaxis(1,3), invTransformMat)
-        eucledeanDist = torch.norm(gtLidarImage-transformedPoints.to(gtLidarImage.device),2,dim=3)
+        transformedPoints = tensorTools.applyTransformationOnTensor(deCalibPoints, invTransformMat)
+        eucledeanDist = torch.norm(gtLidarImage-transformedPoints,2,dim=2)
         
         # get angular error 
         
@@ -52,7 +53,7 @@ def valitation(model, dataLoader, device):
             simpleDistanceSE3[globalIdx] = torch.norm((RtR[idx,:,:] - I[idx,:,:]),'fro').cpu().detach().numpy()
             
             # Eucledean Distance
-            eucledianDistance[globalIdx] =  torch.mean(eucledeanDist[idx,:,:]).detach().cpu().numpy()
+            eucledianDistance[globalIdx] =  torch.mean(eucledeanDist[idx,:]).detach().cpu().numpy()
             
             # Rotation
             rPred = R.from_matrix(predictedTR[idx,:3,:3].cpu().detach().numpy())

@@ -19,7 +19,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 # CUDA extensions are compiled for these GPU architectures (5.2 = GTX TITAN X, 6.1 = TITAN X Pascal)
-ARG TORCH_CUDA_ARCH_LIST="5.2;6.1;7.0;7.5;8.0;8.6+PTX"
+ARG TORCH_CUDA_ARCH_LIST="5.2;6.1;7.0;7.5;8.0;8.6;8.9+PTX"
 ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
 
 # Chamfer distance CUDA op used by the loss (pre-built so it is not JIT-compiled on every start)

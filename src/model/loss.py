@@ -96,33 +96,29 @@ class getLoss(nn.Module):
         return voxel_grid
     
         
-    def forward(self, predTR, colorImg, lidarImg, lidarImgRAW, gtTR, alignMatrix, projMat):
-        
-        lidarImgRAW = lidarImgRAW
-        alignMatrix = alignMatrix
+    def forward(self, predTR, colorImg, depthImg, lidarPoints, gtTR, alignMatrix, projMat):
+        # lidarPoints: (B, N, 3) metric points in the LiDAR frame
+        # gtTR: the de-calibration (network target), alignMatrix: ground-truth LiDAR -> camera
 
-        gtTR = gtTR
-        
         rot = pytorch3D.quaternion_to_matrix(predTR[0])
         transformationMat =  tensorTools.convSO3NTToSE3(rot,predTR[1])
         invTransformMat = tensorTools.calculateInvRTTensorWhole(transformationMat)
-        transformedPoints = tensorTools.applyTransformationOnTensor(lidarImg[:,:3,:,:].moveaxis(1,3), invTransformMat)
 
-        # Align the points raw
-        lidarImgGT = tensorTools.applyTransformationOnTensor(lidarImgRAW[:,:3,:,:].moveaxis(1,3),alignMatrix)
+        # Points as the network sees them (de-calibrated, camera frame), corrected by the prediction
+        deCalibPoints = tensorTools.applyTransformationOnTensor(lidarPoints, torch.bmm(gtTR, alignMatrix))
+        transformedPoints = tensorTools.applyTransformationOnTensor(deCalibPoints, invTransformMat)
+
+        # Ground-truth aligned points (camera frame)
+        lidarImgGT = tensorTools.applyTransformationOnTensor(lidarPoints, alignMatrix)
 
         # Debug:
         if _debug:
-            gtLidarNP = lidarImgGT.cpu().numpy()
-            for batch in range(0,alignMatrix.shape[1]):
-                renderLiDARImageOverLap(gtLidarNP[batch,:,:,:].reshape(-1,3).transpose(),
+            gtLidarNP = lidarImgGT.detach().cpu().numpy()
+            for batch in range(0,alignMatrix.shape[0]):
+                renderLiDARImageOverLap(gtLidarNP[batch].transpose(),
                                         np.moveaxis(colorImg[batch,:,:,:].cpu().numpy(),0,2), np.eye(4), projMat[batch,:,:].cpu().numpy(),
                                         np.eye(4), f'testoverlapfromtensor{batch}.png')
-                
-                print("Breakpoint")
-                
 
-        
         WEUCLoss = torch.tensor(0,device=self.device)
         EUCLoss = torch.tensor(0,device=self.device)
         CHAMPLoss = torch.tensor(0,device=self.device)
@@ -132,11 +128,11 @@ class getLoss(nn.Module):
         
         if ("WEUC" in self.loss) or ("EUC" in self.loss):
             # get Eucledian distance
-            eucledeanDistance = torch.norm(lidarImgGT.transpose(1,3)[:,:,:,:3]-transformedPoints,2,dim=3)
+            eucledeanDistance = torch.norm(lidarImgGT-transformedPoints,2,dim=2)
 
             if("WEUC" in self.loss):
                 # get Weighted Euclidian distance
-                rangeImg = torch.norm(transformedPoints,2,dim=3)
+                rangeImg = torch.norm(transformedPoints,2,dim=2)
                 idx = torch.where(rangeImg < 1)
                 rangeImg = rangeImg.clone()
                 rangeImg[rangeImg < 1] = 1e-5
@@ -159,15 +155,14 @@ class getLoss(nn.Module):
                 EUCLoss = mean*lossweight
 
         if ("MANHATTAN" in self.loss):
-            manhattanDistance = torch.norm(lidarImgGT-transformedPoints,1,dim=3)
+            manhattanDistance = torch.norm(lidarImgGT-transformedPoints,1,dim=2)
             mean = manhattanDistance.view(manhattanDistance.shape[0],-1).mean(-1,keepdim=True).mean()
             lossweight = self.lossWeight[self.loss.index("MANHATTAN")]
             MANLoss = mean * lossweight
 
         if ("CHAMP" in self.loss):
             # Get Champer distance'
-            d1, d2, _, _ = chamfer_dist(transformedPoints.reshape((transformedPoints.shape[0],-1,3)),
-                                        lidarImgGT.transpose(1,3)[:,:,:,:3].reshape((lidarImgGT.shape[0],-1, 3)))
+            d1, d2, _, _ = chamfer_dist(transformedPoints, lidarImgGT)
             d1 = torch.mean(torch.sqrt(d1))
             d2 = torch.mean(torch.sqrt(d2))
             d = (d1 + d2) / 2
@@ -234,34 +229,6 @@ class getLoss(nn.Module):
             print("Breakpoint")
         '''
             
-        minCords = torch.min(torch.cat([lidarImgGT.reshape((lidarImgGT.shape[0],lidarImgGT.shape[1]*lidarImgGT.shape[2],lidarImgGT.shape[3])),
-                                       transformedPoints.reshape((lidarImgGT.shape[0],lidarImgGT.shape[1]*lidarImgGT.shape[2],lidarImgGT.shape[3]))],dim=1),dim=1).values
-        maxCords = torch.max(torch.cat([lidarImgGT.reshape((lidarImgGT.shape[0],lidarImgGT.shape[1]*lidarImgGT.shape[2],lidarImgGT.shape[3])),
-                                       transformedPoints.reshape((lidarImgGT.shape[0],lidarImgGT.shape[1]*lidarImgGT.shape[2],lidarImgGT.shape[3]))],dim=1),dim=1).values
-        
-        gridSize = 32
-        
-        '''
-        # Test Grid
-        # Generate synthetic point cloud data
-        np.random.seed(0)
-        point_cloud1 = np.random.multivariate_normal([0, 0, 0], np.eye(3), 1000)
-        point_cloud2 = np.random.multivariate_normal([1, 1, 1], np.eye(3), 1000)
-
-        # Convert to PyTorch tensors
-        point_cloud1 = torch.tensor(point_cloud1, dtype=torch.float32)
-        point_cloud2 = torch.tensor(point_cloud2, dtype=torch.float32)
-        
-        min_coords = torch.min(torch.cat([point_cloud1, point_cloud2]), dim=0).values
-        max_coords = torch.max(torch.cat([point_cloud1, point_cloud2]), dim=0).values
-        '''
-        
-        voxel_grid1 = self.ptCld2VoxelGrid(lidarImgGT.reshape((lidarImgGT.shape[0],lidarImgGT.shape[1]*lidarImgGT.shape[2],lidarImgGT.shape[3])),
-                                           minCords, maxCords, gridSize)
-        voxel_grid2 = self.ptCld2VoxelGrid(transformedPoints.reshape((lidarImgGT.shape[0],lidarImgGT.shape[1]*lidarImgGT.shape[2],lidarImgGT.shape[3])),
-                                           minCords, maxCords, gridSize)
-        
-        kL_distance = self.kl_divergence(voxel_grid1,voxel_grid2)
 
 
         totalLoss = WEUCLoss + EMDLoss +\

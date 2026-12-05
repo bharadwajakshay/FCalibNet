@@ -3,7 +3,7 @@ import torch
 
 class transRegression(nn.Module):
     
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, featureLength, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
     
         channels = 128
@@ -12,7 +12,7 @@ class transRegression(nn.Module):
         self.batchNorm1 = nn.BatchNorm1d(64)
         self.conv2 = nn.Conv1d(64,32,kernel_size=1,padding='valid',bias=False)
         self.batchNorm2 = nn.BatchNorm1d(32)
-        self.fc = nn.Linear(3488,3)
+        self.fc = nn.Linear(32*featureLength,3)
         self.Relu = nn.ReLU(inplace=False)
         self.tanH = nn.Tanh()
         self.avgPooling = nn.AdaptiveAvgPool3d((10,4,1))
@@ -33,7 +33,7 @@ class transRegression(nn.Module):
     
 class rotRegression(nn.Module):
     
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, featureLength, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
     
         channels = 128
@@ -42,7 +42,7 @@ class rotRegression(nn.Module):
         self.batchNorm1 = nn.BatchNorm1d(64)
         self.conv2 = nn.Conv1d(64,32,kernel_size=1,padding='valid',bias=False)
         self.batchNorm2 = nn.BatchNorm1d(32)
-        self.fc = nn.Linear(3488,4)
+        self.fc = nn.Linear(32*featureLength,4)
         self.Relu = nn.ReLU(inplace=False)
         self.tanH = nn.Tanh()
         self.avgPooling = nn.AdaptiveAvgPool3d((10,4,1))

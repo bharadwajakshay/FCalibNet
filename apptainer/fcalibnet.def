@@ -17,7 +17,7 @@ From: pytorch/pytorch:2.1.0-cuda12.1-cudnn8-devel
     export PYTHONUNBUFFERED=1
     # keep packages from ~/.local on the host out of the container
     export PYTHONNOUSERSITE=1
-    export TORCH_CUDA_ARCH_LIST="5.2;6.1;7.0;7.5;8.0;8.6+PTX"
+    export TORCH_CUDA_ARCH_LIST="5.2;6.1;7.0;7.5;8.0;8.6;8.9+PTX"
 
 %post
     export DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -27,8 +27,8 @@ From: pytorch/pytorch:2.1.0-cuda12.1-cudnn8-devel
 
     pip install -r /opt/fcalibnet/requirements.txt
 
-    # CUDA extensions for Maxwell (5.2), Pascal (6.1) and newer GPUs; no GPU needed to compile
-    export TORCH_CUDA_ARCH_LIST="5.2;6.1;7.0;7.5;8.0;8.6+PTX"
+    # CUDA extensions for Maxwell (5.2), Pascal (6.1) up to Ada (8.9, e.g. L40); no GPU needed to compile
+    export TORCH_CUDA_ARCH_LIST="5.2;6.1;7.0;7.5;8.0;8.6;8.9+PTX"
     pip install --no-build-isolation /opt/fcalibnet/build/Chamfer3D
     pip install --no-deps /opt/fcalibnet/build/UNet3D
     rm -rf /opt/fcalibnet/build

@@ -1,9 +1,24 @@
+'''
+Train FCalibNet.
+
+    python src/fcalibnet.py                      single process; spawns one DDP process per GPU
+                                                 when config.DDPT is set and more than one GPU is visible
+    torchrun --nproc_per_node=4 src/fcalibnet.py DDP launched by torchrun (also multi-node / Slurm)
+
+Pick GPUs with CUDA_VISIBLE_DEVICES. config.training['batchSize'] is the global batch size:
+with DDP each GPU gets batchSize // world size samples per step.
+'''
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data.distributed import DistributedSampler
 import time
 import numpy as np
 from tqdm import tqdm
 import os
-import datetime
+import socket
+import glob
 from model.model import fCalibNet
 from dataLoader import dataLoader
 from datetime import datetime
@@ -15,32 +30,7 @@ import config
 import logging
 import csv
 
-from common.tensorTools import applyTransformationOnTensor
-
-# Get current system
-programStartTime = datetime.now()
-
-# Enabling logging
-logfileDir = os.path.join(config.logDir, config.mode)
-if not os.path.exists(logfileDir):
-    os.makedirs(logfileDir)
-logfile = os.path.join(logfileDir,'-'.join((config.name,str(programStartTime.date()),
-                                    str(programStartTime.hour),
-                                    str(programStartTime.minute)))+'.log')
-
-logging.basicConfig(filename=logfile,
-                    filemode='w',
-                    format='%(asctime)s:%(name)s - %(levelname)s %(message)s',
-                    datefmt='%H:%M:%S',
-                    level=logging.DEBUG)
-
-# logging loss. Need to setup directories
-lossLogDir = os.path.join(config.logDir,'loss','-'.join((config.name,str(programStartTime.date()),
-                            str(programStartTime.hour),
-                                    str(programStartTime.minute))))
-
-if not os.path.exists(lossLogDir):
-    os.makedirs(lossLogDir)
+from model.loss import getLoss
 
 # Optimization and debug parameters
 
@@ -49,75 +39,235 @@ if not os.path.exists(lossLogDir):
 # torch.backends.cudnn.benchmark = True
 # torch.cuda.set_sync_debug_mode('warn')
 
-from model.loss import getLoss
-
 _profile = config.run_profiler
 _testdata = config.use_TestData
 
+
+def runName(startTime):
+    return '-'.join((config.name, str(startTime.date()), str(startTime.hour), str(startTime.minute)))
+
+
+def setupLogging(rank, startTime):
+    # Only rank 0 writes the log file; other ranks report warnings and errors to stderr
+    if rank == 0:
+        logfileDir = os.path.join(config.logDir, config.mode)
+        os.makedirs(logfileDir, exist_ok=True)
+        logging.basicConfig(filename=os.path.join(logfileDir, runName(startTime) + '.log'),
+                            filemode='w',
+                            format='%(asctime)s:%(name)s - %(levelname)s %(message)s',
+                            datefmt='%H:%M:%S',
+                            level=logging.DEBUG,
+                            force=True)     # replace any handler an imported module already installed
+    else:
+        logging.basicConfig(format=f'[rank {rank}] %(asctime)s - %(levelname)s %(message)s',
+                            datefmt='%H:%M:%S',
+                            level=logging.WARNING,
+                            force=True)
+
+
+def resumeCheckpointPath():
+    '''
+    Checkpoint to resume from, or None.
+      FCALIB_RESUME=latest   newest *Progressive.pth in config.checkpointDir (none yet: start fresh).
+                             Lets a chain of time-limited jobs continue one run.
+      FCALIB_RESUME=<path>   that file (relative paths are taken from config.checkpointDir)
+      unset                  config.training['loadFromCheckpoint'] / config.chkPointFileName
+    '''
+    resume = os.environ.get('FCALIB_RESUME', '').strip()
+    if resume.lower() == 'latest':
+        candidates = glob.glob(os.path.join(config.checkpointDir, '*Progressive.pth'))
+        return max(candidates, key=os.path.getmtime) if candidates else None
+    if resume:
+        return resume if os.path.isabs(resume) else os.path.join(config.checkpointDir, resume)
+    if config.training['loadFromCheckpoint']:
+        return os.path.join(config.checkpointDir, config.chkPointFileName)
+    return None
+
+
+def bestSavedDistance():
+    # Inference checkpoints are named ...-ED-<mean euclidean distance>-Inference.pth
+    best = 10000000
+    for path in glob.glob(os.path.join(config.checkpointDir, f'{config.name}-*-ED-*-Inference.pth')):
+        try:
+            best = min(best, float(os.path.basename(path).rsplit('-ED-', 1)[1].split('-Inference')[0]))
+        except ValueError:
+            pass
+    return best
+
+
+def numWorkersPerProcess(worldSize):
+    # Cap config.numWorkers so all processes' workers fit on the CPUs this job was given (Slurm -c)
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus = os.cpu_count() or 1
+    return max(0, min(config.numWorkers, cpus // worldSize - 1))
+
+
+def freePort():
+    with socket.socket() as s:
+        s.bind(('', 0))
+        return s.getsockname()[1]
+
+
+def gatherArrays(arrays, distributed):
+    # Concatenate each validation array across ranks so every rank sees the full validation set
+    if not distributed:
+        return arrays
+    gathered = [None]*dist.get_world_size()
+    dist.all_gather_object(gathered, arrays)
+    return tuple(np.concatenate([g[i] for g in gathered]) for i in range(len(arrays)))
+
+
 def main():
-    
+    if 'LOCAL_RANK' in os.environ:
+        # Launched by torchrun: one process per GPU, rendezvous settings come from the environment
+        train(int(os.environ['LOCAL_RANK']), int(os.environ['RANK']), int(os.environ['WORLD_SIZE']),
+              startTime=datetime.now())
+        return
+
+    nGPUs = torch.cuda.device_count()
+    if config.DDPT and nGPUs > 1:
+        # Spawn one process per visible GPU on this machine
+        os.environ.setdefault('MASTER_ADDR', 'localhost')
+        os.environ.setdefault('MASTER_PORT', str(freePort()))
+        print(f"{nGPUs} GPUs found. Starting Distributed Data Parallel training with {nGPUs} processes.")
+        startTime = datetime.now()
+        mp.spawn(spawnedWorker, args=(nGPUs, startTime), nprocs=nGPUs, join=True)
+    else:
+        train(0, 0, 1, startTime=datetime.now())
+
+
+def spawnedWorker(localRank, worldSize, startTime):
+    train(localRank, localRank, worldSize, startTime)
+
+
+def train(localRank, rank, worldSize, startTime):
+    distributed = worldSize > 1
+    isMain = rank == 0
+    setupLogging(rank, startTime)
+
+    if distributed:
+        torch.cuda.set_device(localRank)
+        dist.init_process_group(backend='nccl', rank=rank, world_size=worldSize)
+
+    try:
+        runTraining(localRank, rank, worldSize, startTime, distributed, isMain)
+    finally:
+        if distributed:
+            dist.destroy_process_group()
+
+
+def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
+
     logging.info(f"Training network {config.name}.")
 
-    if not os.path.exists(config.checkpointDir):
-        logging.info("Checkpoint directory not found. Creating checkpoint directory.")
-        os.makedirs(config.checkpointDir)
+    lossLogDir = os.path.join(config.logDir, 'loss', runName(startTime))
+    if isMain:
+        os.makedirs(lossLogDir, exist_ok=True)
+        if not os.path.exists(config.checkpointDir):
+            logging.info("Checkpoint directory not found. Creating checkpoint directory.")
+            os.makedirs(config.checkpointDir)
 
     torch.cuda.empty_cache()
 
-    #define your model here 
-    model = fCalibNet()
-
     if torch.cuda.is_available():
-        device = 'cuda'
-        if config.DDPT:
-            #TODO: enable Distributed data parallel training
-            logging.info('Placeholder as I need to something for syntax')
-        elif torch.cuda.device_count()>1 and config.DPT:
-            logging.info('Multiple GPUs found. Moving to Dataparallel approach')
-            model = torch.nn.DataParallel(model)
-        else:
-            logging.info('Training on a single GPU')
-            
-        if config.modelParallel:
-            if not torch.cuda.device_count()>1:
-                logging.error("Only a single GPU is found. Cant train with model parallel mode. Exiting")
-                exit(-1)
-            else:
-                logging.info(f"{torch.cuda.device_count()} GPUS found. Enabling Model parallel training")
+        device = torch.device('cuda', localRank)
     else:
         logging.info("Using default CPU for training")
-        device = 'cpu'
+        device = torch.device('cpu')
 
-    model = model.to(device) #ASB handeled in the model constructor
-    loss = getLoss().to(device)
-    lastepoch = -1
-    
+    # define your model here. Rank 0 builds it first so only one process downloads the pretrained weights
+    if distributed and not isMain:
+        dist.barrier()
+    model = fCalibNet()
+    if distributed and isMain:
+        dist.barrier()
+
+    # Freeze the color backbone (pretrained weights). This has to happen before DDP wraps the model:
+    # DDP only synchronizes the parameters that require gradients when it is created.
+    for params in model.colorEfficientNet.parameters():
+        params.requires_grad = False
+
+    # Load the checkpoint into the plain model, before any wrapping, so the state-dict keys match
+    logging.info("Checking if training needs to resume from checkpoint")
+    startEpoch = 0
+    checkpoint = None
+    chkPointPath = resumeCheckpointPath()
+    if chkPointPath is not None:
+        logging.info(f"Resuming from checkpoint is enabled. Trying to load checkpoint {chkPointPath}.")
+        if os.path.exists(chkPointPath):
+            logging.info("Found Checkpoint.. Loading the model weights")
+            checkpoint = torch.load(chkPointPath, map_location='cpu')
+            model.load_state_dict(checkpoint['model_state_dict'])
+            # The checkpoint stores the last completed epoch
+            startEpoch = checkpoint['epoch'] + 1
+            logging.debug(f"Successfully loaded {chkPointPath}, resuming at epoch {startEpoch}")
+        else:
+            logging.error("Unable to find checkpoint. Proceeding without loading the weights. Training from epoch 0 ")
+    else:
+        logging.info("No checkpoint to resume from. Training from scratch.")
+
+    if startEpoch >= config.training['epoch']:
+        logging.info(f"Checkpoint is already at the last epoch ({config.training['epoch']}). Nothing to train.")
+        if isMain:
+            print(f"Training already complete ({config.training['epoch']} epochs). Nothing to do.")
+        return
+
+    if distributed:
+        if config.syncBatchNorm:
+            # BatchNorm statistics over the global batch instead of each GPU's share of it
+            model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
+        model = model.to(device)
+        model = DDP(model, device_ids=[localRank], output_device=localRank)
+        logging.info(f"Distributed Data Parallel training on {worldSize} GPUs "
+                     f"(SyncBatchNorm {'on' if config.syncBatchNorm else 'off'})")
+    elif device.type == 'cuda' and torch.cuda.device_count() > 1 and config.DPT:
+        logging.info('Multiple GPUs found. Moving to Dataparallel approach')
+        model = torch.nn.DataParallel(model).to(device)
+    else:
+        logging.info('Training on a single GPU' if device.type == 'cuda' else 'Training on the CPU')
+        model = model.to(device)
+
+    # The network without the DDP / DataParallel wrapper (for sub-modules and checkpoints)
+    rawModel = model.module if isinstance(model, (DDP, torch.nn.DataParallel)) else model
+
+    if config.modelParallel:
+        if not torch.cuda.device_count()>1:
+            logging.error("Only a single GPU is found. Cant train with model parallel mode. Exiting")
+            exit(-1)
+        else:
+            logging.info(f"{torch.cuda.device_count()} GPUS found. Enabling Model parallel training")
+
+    loss = getLoss(device=device).to(device)
+
+    trainableParams = [p for p in model.parameters() if p.requires_grad]
+
     # Setup optimizer
     if config.optimizer == 'Adam':
         logging.info(f"Setting up optimizer.\n Adam Optimizer:\n Parameters:\n \
                 \t Learning Rate: {config.training['learningRate']}\n \
                 \t Betas: {config.training['beta0']} - {config.training['beta1']}\n \
                 \t Weight Decay: {config.training['decayRate']}")
-        
+
         optimizer = torch.optim.Adam(
-            params = model.parameters(),
+            params = trainableParams,
             lr = config.training['learningRate'],
             betas = (config.training['beta0'], config.training['beta1']),
             weight_decay = config.training['decayRate'])
-        
+
     elif config.optimizer == 'SGD':
         logging.info(f"Setting up optimizer. Selecting SGD Optimizer:\n  Parameters:\n \
                 \t Learning Rate: {config.training['learningRate']}\n \
-                \t Betas: {config.training['beta0']} - {config.training['beta1']}\n \
                 \t Weight Decay: {config.training['decayRate']}\n \
                 \t Momentum: {config.training['momentum']}")
-        
+
         optimizer = torch.optim.SGD(
-            params = model.parameters(),
+            params = trainableParams,
             lr = config.training['learningRate'],
             weight_decay = config.training['decayRate'],
             momentum = config.training['momentum'])
-    
+
     else:
         logging.error("Current optimizer setting is not supported. Exititng.")
         exit(-1)
@@ -135,186 +285,196 @@ def main():
                      Scheduler parameters: \n \
                      \t Steps : {config.scheduler['step']}")
         scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer,
-                                                        last_epoch=lastepoch,
                                                         milestones=config.scheduler['step'])
 
     else:
         logging.error("Current scheduler setting is not supported. Exititng.")
         exit(-1)
 
-    # Load the checkpoint
-    logging.info("Checking if training needs to resume from checkpoint")
-    loadedEpochs = 0
-    if config.training['loadFromCheckpoint']:
-        logging.info("Resuming from checkpoint is enabled. Trying to load checkpoint.")
-        if os.path.exists(os.path.join(config.checkpointDir,config.chkPointFileName)):
-            logging.info("Found Checkpoint.. Loading the model weights")
-            modelWeights = torch.load(os.path.join(config.checkpointDir,config.chkPointFileName))
-            logging.debug(f"Successfully loaded the {os.path.join(config.checkpointDir,config.chkPointFileName)} file ")
-            loadedEpochs = modelWeights['epoch']
-            logging.debug(f"Successfully loaded previous training epoch :{loadedEpochs}")
-            optimizer.load_state_dict(modelWeights['optimizer_state_dict'])
-            logging.debug(f"Successfully loaded optimizer parameters")
-            scheduler.load_state_dict(modelWeights['scheduler_state_dict'])
-            logging.debug(f"Successfully loaded scheduler parameters")
-            model.load_state_dict(modelWeights['model_state_dict'])
-            logging.debug(f"Successfully loaded mode weights")
-        else:
-            logging.error("Unable to find checkpoint. Proceeding without loading the weights. Training from epoch 0 ")
-    else:
-        logging.info("Resuming from checkpoint is Disabled. Training from scratch.")
+    if checkpoint is not None:
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        logging.debug("Successfully loaded optimizer and scheduler parameters")
 
+    # config.training['batchSize'] is the global batch: each process loads its share
+    perGPUBatch = config.training['batchSize'] // worldSize
+    if perGPUBatch < 1:
+        logging.error(f"Batch size {config.training['batchSize']} is smaller than the number of GPUs ({worldSize}). Exiting")
+        exit(-1)
+    if perGPUBatch*worldSize != config.training['batchSize']:
+        logging.warning(f"Batch size {config.training['batchSize']} does not split evenly over {worldSize} GPUs: "
+                        f"using {perGPUBatch} per GPU ({perGPUBatch*worldSize} in total)")
+
+    workers = numWorkersPerProcess(worldSize)
+    logging.info(f"Data loader workers per process: {workers}")
 
     logging.info(f"Loading dataloader. Datafile: {config.datasetFile}")
     trainingData = dataLoader(config.datasetFile, mode='train', reducedList=True if _testdata else False, overfit=True if config.overfitData else False)
-    validationData = dataLoader(config.datasetFile, mode='val', reducedList=True if _testdata else False, overfit=True if config.overfitData else False) 
+    validationData = dataLoader(config.datasetFile, mode='val', reducedList=True if _testdata else False, overfit=True if config.overfitData else False)
+
+    # Each process sees a different shard of the data; the sampler does the shuffling
+    trainSampler = DistributedSampler(trainingData, shuffle=True, drop_last=True) if distributed else None
+    valSampler = DistributedSampler(validationData, shuffle=False, drop_last=True) if distributed else None
+
     trainingDataLoader = torch.utils.data.DataLoader(trainingData,
-                                                     batch_size=config.training['batchSize'],
-                                                     shuffle=True,
-                                                     num_workers=1,
-                                                     drop_last=True,
-                                                     pin_memory=True)
-    
-    validatingDataLoader = torch.utils.data.DataLoader(validationData,
-                                                     batch_size=config.training['batchSize'],
-                                                     shuffle=True,
-                                                     num_workers=10,
+                                                     batch_size=perGPUBatch,
+                                                     shuffle=trainSampler is None,
+                                                     sampler=trainSampler,
+                                                     num_workers=workers,
                                                      drop_last=True,
                                                      pin_memory=True)
 
-    monitorDist = 10000000
+    validatingDataLoader = torch.utils.data.DataLoader(validationData,
+                                                     batch_size=perGPUBatch,
+                                                     shuffle=False,
+                                                     sampler=valSampler,
+                                                     num_workers=workers,
+                                                     drop_last=True,
+                                                     pin_memory=True)
+
+    # Best validation distance so far: when resuming, continue from the best saved *Inference.pth
+    monitorDist = bestSavedDistance() if checkpoint is not None else 10000000
+    logging.info(f"Best validation distance so far: {monitorDist}")
     previousfilePath = None
     logging.info("Starting to train the network")
-    
+
     if _profile:
         # Start profiling
         prof = torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
             record_shapes=False)
-    
+
     meanLossArray = []
-    for epochs in range(loadedEpochs,config.training['epoch']):
+    for epochs in range(startEpoch,config.training['epoch']):
         epochStartTime = time.time()
         logging.info(f"Training details:\n \
                      \t Epoch: {epochs}\n \
-                     \t Batch Size: {config.training['batchSize']}\n \
+                     \t Batch Size: {perGPUBatch*worldSize} ({perGPUBatch} per GPU x {worldSize})\n \
                      \t Learning Rate:{optimizer.param_groups[0]['lr']}")
 
-        
+        if trainSampler is not None:
+            # Different shuffle every epoch, identical on all ranks
+            trainSampler.set_epoch(epochs)
+
         # put model in training mode
-        model = model.train()
-        # Freeze the colormodel weights as pretrained weights are being used
-        model.colorEfficientNet = model.colorEfficientNet.eval()
-        for params in model.colorEfficientNet.parameters():
-            params.requires_grad = False
+        model.train()
+        # Keep the frozen, pretrained color backbone in eval mode (fixed BatchNorm statistics)
+        rawModel.colorEfficientNet.eval()
 
         if _profile:
             prof.start()
-        #  get your data
+        #  get your data
         lossValueArray = []
-        for dataBatch, data in tqdm(enumerate(trainingDataLoader,0),total=len(trainingDataLoader)):
+        for dataBatch, data in tqdm(enumerate(trainingDataLoader,0),total=len(trainingDataLoader), disable=not isMain):
             optimizer.zero_grad(set_to_none=True)
-            
-            colorImage, lidarImage, lidarImageRaw, gtTransfrom, initAlignTransform, projectionMat = data
 
-            colorImage = colorImage.to(device)
-            lidarImage = lidarImage.to(device)
-            initAlignTransform = initAlignTransform.to(device)
-            gtTransfrom = gtTransfrom.to(device)
-            lidarImageRaw = lidarImageRaw.to(device)
+            colorImage, depthImage, lidarPoints, gtTransfrom, initAlignTransform, projectionMat = data
 
-            [predRot, predTrans] = model(colorImage, lidarImage)
+            colorImage = colorImage.to(device, non_blocking=True)
+            depthImage = depthImage.to(device, non_blocking=True)
+            initAlignTransform = initAlignTransform.to(device, non_blocking=True)
+            gtTransfrom = gtTransfrom.to(device, non_blocking=True)
+            lidarPoints = lidarPoints.to(device, non_blocking=True)
 
-            lossVal = loss([predRot, predTrans], colorImage, lidarImage, lidarImageRaw, 
+            [predRot, predTrans] = model(colorImage, depthImage)
+
+            lossVal = loss([predRot, predTrans], colorImage, depthImage, lidarPoints,
                            gtTransfrom, initAlignTransform, projectionMat)
 
             lossVal.backward()
 
             optimizer.step()
-            
-            
-            lossValueArray.append(float(lossVal.detach().cpu().numpy()))
-        
-        # Write losses to csv
-        with open(os.path.join(lossLogDir,f"loss_Epoch_{epochs}.csv"),'w') as f:
-            writer = csv.writer(f)
-            writer.writerows(map(lambda x: [x], lossValueArray))
-            
+
+            # Log the loss averaged over all GPUs
+            lossReport = lossVal.detach().clone()
+            if distributed:
+                dist.all_reduce(lossReport, op=dist.ReduceOp.AVG)
+            lossValueArray.append(float(lossReport.cpu()))
+
         # Keep track of mean loss
         meanLossArray.append(sum(lossValueArray)/len(lossValueArray))
-            
-        
+
+        if isMain:
+            # Write losses to csv
+            with open(os.path.join(lossLogDir,f"loss_Epoch_{epochs}.csv"),'w') as f:
+                writer = csv.writer(f)
+                writer.writerows(map(lambda x: [x], lossValueArray))
+
         if _profile:
             prof.stop()
-            print(prof.key_averages(group_by_input_shape=True).table(sort_by="cpu_time_total", row_limit=10))
-            
-        # need to write loss values to a file
+            if isMain:
+                print(prof.key_averages(group_by_input_shape=True).table(sort_by="cpu_time_total", row_limit=10))
 
         epochEndTime = time.time()
         logging.info(f"Epoch training elapsed time:{(epochEndTime - epochStartTime)/60.0:3f} mins")
         logging.info("Validating the model")
-        # Validation
+        # Validation: every rank evaluates its shard, the results are gathered on all ranks
         with torch.no_grad():
             validationStartTime = time.time()
             logging.info("Setting model to evaluation mode.")
-            model = model.eval()
-            SE3Dist, eucledianDist, translation, eulerAngle, absEulerAngleErr, absTranslationErr = valitation(model, validatingDataLoader, device)
+            model.eval()
+            SE3Dist, eucledianDist, translation, eulerAngle, absEulerAngleErr, absTranslationErr = gatherArrays(
+                valitation(model, validatingDataLoader, device, showProgress=isMain), distributed)
             validationEndTime = time.time()
             logging.info(f"Validation elapsed time: {(validationEndTime - validationStartTime)/60.0:3f} mins")
 
-        # Scheduler step
+        # Scheduler step (same metric on every rank, so the learning rates stay in step)
         logging.info("Stepping thru scheduler")
-        
+
         if config.scheduler['name'] == 'ROP':
             scheduler.step(np.mean(eucledianDist))
         else:
             scheduler.step()
 
-        print(f"Mean loss value = {meanLossArray[epochs]}")
-        logging.info((f"Mean loss value = {meanLossArray[epochs]}"))
-        print(f"Epoch: {epochs}\t Mean SE3 Dist = {np.mean(SE3Dist):3f} \t Mean Eucledian Distance = {np.mean(eucledianDist):3f}")
-        logging.info((f"Epoch: {epochs}\t Mean SE3 Dist = {np.mean(SE3Dist):3f} \t Mean Eucledian Distance = {np.mean(eucledianDist):3f}"))
-        print(f"Mean Absolute Errors: Euler angles: x={np.mean(absEulerAngleErr,1)[0]:3f}\u00b0, y={np.mean(absEulerAngleErr,1)[1]:3f}\u00b0, z={np.mean(absEulerAngleErr,1)[2]:3f}\u00b0\
-              \t Translation: x={np.mean(absTranslationErr,1)[0]:3f}m, y={np.mean(absTranslationErr,1)[1]:3f}m, z={np.mean(absTranslationErr,1)[2]:3f}m")
-        logging.info(f"Mean Absolute Errors: Euler angles: x={np.mean(absEulerAngleErr,1)[0]:3f}\u00b0, y={np.mean(absEulerAngleErr,1)[1]:3f}\u00b0, z={np.mean(absEulerAngleErr,1)[2]:3f}\u00b0\
-              \t Translation: x={np.mean(absTranslationErr,1)[0]:3f}m, y={np.mean(absTranslationErr,1)[1]:3f}m, z={np.mean(absTranslationErr,1)[2]:3f}m")
-        
-        if monitorDist > np.mean(eucledianDist):
-            
-            monitorDist = np.mean(eucledianDist)
-            if not os.path.exists(config.checkpointDir):
-                os.makedirs(config.checkpointDir)
-            timeStamp = datetime.now()
-            checkPointFileName = '-'.join((config.name, str(timeStamp.date()),
-                                    str(timeStamp.hour), str(timeStamp.minute),
-                                    'Epoch',f"{epochs}","ED",f"{np.mean(eucledianDist):3f}","Inference.pth"))
-            
-            checkpointPath = os.path.join(config.checkpointDir,checkPointFileName)
+        if isMain:
+            print(f"Mean loss value = {meanLossArray[-1]}")
+            logging.info((f"Mean loss value = {meanLossArray[-1]}"))
+            print(f"Epoch: {epochs}\t Mean SE3 Dist = {np.mean(SE3Dist):3f} \t Mean Eucledian Distance = {np.mean(eucledianDist):3f}")
+            logging.info((f"Epoch: {epochs}\t Mean SE3 Dist = {np.mean(SE3Dist):3f} \t Mean Eucledian Distance = {np.mean(eucledianDist):3f}"))
+            # Mean over samples (axis 0). Euler angles are computed in 'zxy' order, so columns are z, x, y
+            meanAngErr = np.mean(absEulerAngleErr, 0)
+            meanTransErr = np.mean(absTranslationErr, 0)
+            errMsg = (f"Mean Absolute Errors: Euler angles: z={meanAngErr[0]:3f}°, x={meanAngErr[1]:3f}°, y={meanAngErr[2]:3f}°"
+                      f"\t Translation: x={meanTransErr[0]:3f}m, y={meanTransErr[1]:3f}m, z={meanTransErr[2]:3f}m")
+            print(errMsg)
+            logging.info(errMsg)
 
-            saveCheckPoint(model, optimizer, epochs, lossVal, scheduler, checkpointPath)
-            logging.info(f"Milestone Achieved. Saving checkpoint\n \
-                 \tEpoch :{epochs}\n \
-                 \tLoss: {loss}\n \
-                 \tCheckpoint Path: {checkpointPath}\n \
-                 \tMonitoring Metric:{monitorDist} " )
-        
-        if not os.path.exists(config.checkpointDir):
-            os.makedirs(config.checkpointDir)
-        timeStamp = datetime.now()
-        progressiveCheckPointFileName = '-'.join((config.name, str(timeStamp.date()),
+            # Checkpoints hold the unwrapped model, so they load with or without DDP
+            if monitorDist > np.mean(eucledianDist):
+
+                monitorDist = np.mean(eucledianDist)
+                os.makedirs(config.checkpointDir, exist_ok=True)
+                timeStamp = datetime.now()
+                checkPointFileName = '-'.join((config.name, str(timeStamp.date()),
                                         str(timeStamp.hour), str(timeStamp.minute),
-                                        'Epoch',f"{epochs}","ED",f"{np.mean(eucledianDist):3f}","Progressive.pth"))
+                                        'Epoch',f"{epochs}","ED",f"{np.mean(eucledianDist):3f}","Inference.pth"))
 
-        checkPointFilePath = os.path.join(config.checkpointDir,progressiveCheckPointFileName)
-        saveCheckPoint(model, optimizer, epochs, lossVal, scheduler, checkPointFilePath)
-        if not previousfilePath == None:
-            os.remove(previousfilePath)
-        previousfilePath = checkPointFilePath
-        
-    # Write losses to csv
-    with open(os.path.join(lossLogDir,f"Mean_Loss_all_epochs.csv"),'w') as f:
-        writer = csv.writer(f)
-        writer.writerows(map(lambda x: [x], meanLossArray)) 
+                checkpointPath = os.path.join(config.checkpointDir,checkPointFileName)
+
+                saveCheckPoint(rawModel, optimizer, epochs, meanLossArray[-1], scheduler, checkpointPath)
+                logging.info(f"Milestone Achieved. Saving checkpoint\n \
+                     \tEpoch :{epochs}\n \
+                     \tLoss: {meanLossArray[-1]}\n \
+                     \tCheckpoint Path: {checkpointPath}\n \
+                     \tMonitoring Metric:{monitorDist} " )
+
+            os.makedirs(config.checkpointDir, exist_ok=True)
+            timeStamp = datetime.now()
+            progressiveCheckPointFileName = '-'.join((config.name, str(timeStamp.date()),
+                                            str(timeStamp.hour), str(timeStamp.minute),
+                                            'Epoch',f"{epochs}","ED",f"{np.mean(eucledianDist):3f}","Progressive.pth"))
+
+            checkPointFilePath = os.path.join(config.checkpointDir,progressiveCheckPointFileName)
+            saveCheckPoint(rawModel, optimizer, epochs, meanLossArray[-1], scheduler, checkPointFilePath)
+            if not previousfilePath == None:
+                os.remove(previousfilePath)
+            previousfilePath = checkPointFilePath
+
+    if isMain:
+        # Write losses to csv
+        with open(os.path.join(lossLogDir,f"Mean_Loss_all_epochs.csv"),'w') as f:
+            writer = csv.writer(f)
+            writer.writerows(map(lambda x: [x], meanLossArray))
 
 
 
