@@ -196,6 +196,7 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
     if distributed and not isMain:
         dist.barrier()
     model = fCalibNet()
+    logging.info(f"Fusion of LiDAR and camera features: {model.fusion} (run {config.name})")
     if distributed and isMain:
         dist.barrier()
 

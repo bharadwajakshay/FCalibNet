@@ -117,9 +117,19 @@ def best_checkpoint():
     return min(paths, key=lambda p: float(os.path.basename(p).rsplit('-ED-', 1)[1].split('-')[0]))
 
 
+def checkpoint_fusion(checkpoint):
+    """Fusion module of a checkpoint: stored since the cost-volume option, else from the weight names."""
+    if checkpoint.get('fusion'):
+        return checkpoint['fusion']
+    keys = checkpoint['model_state_dict']
+    return 'costVolume' if any(k.startswith('featureAnalysis.projLidar') for k in keys) else 'crossAttention'
+
+
 def load_model(path, device):
-    model = fCalibNet()
     checkpoint = torch.load(path, map_location='cpu', weights_only=False)
+    fusion = checkpoint_fusion(checkpoint)
+    model = fCalibNet(fusion=fusion)
+    print(f'Fusion: {fusion}')
     model.load_state_dict(checkpoint['model_state_dict'])
     model.to(device).eval()
     return model, checkpoint.get('epoch')

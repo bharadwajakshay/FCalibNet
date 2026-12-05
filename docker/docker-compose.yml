@@ -29,6 +29,7 @@ services:
       TORCH_HOME: /workspace/.cache/torch     # pretrained ResNet weights, kept between runs
       MPLCONFIGDIR: /tmp/matplotlib
       FCALIB_DATA_ROOT: /datasets             # index paths are relative to this
+      FCALIB_FUSION: ${FCALIB_FUSION:-crossAttention}   # crossAttention | costVolume (see src/config.py)
     volumes:
       - ..:/workspace             # code, data/, checkpoints/, logs/
       - type: bind

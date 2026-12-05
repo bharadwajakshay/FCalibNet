@@ -10,6 +10,10 @@
 #   jid=$(sbatch --parsable apptainer/train_arc.slurm)
 #   for i in 1 2 3; do jid=$(sbatch --parsable --dependency=afterany:$jid apptainer/train_arc.slurm); done
 #
+# Fusion of LiDAR and camera features (src/config.py): cross-attention by default; for the cost-volume
+# ablation submit with  FCALIB_FUSION=costVolume sbatch apptainer/train_arc.slurm  (its own run name, so
+# its checkpoints and resume never mix with the cross-attention run). Apptainer passes it into the container.
+#
 # Jobs that start after the last epoch exit straight away. To start a new run instead of
 # continuing, move the old checkpoints/ folder away first (or set FCALIB_RESUME= below).
 #
@@ -43,7 +47,7 @@ export DATASET_ROOT="${DATASET_ROOT:-$HOME/datasets}"
 export FCALIB_RESUME="${FCALIB_RESUME-latest}"
 
 echo "Job ${SLURM_JOB_ID} on $(hostname), $(date)"
-echo "GPUs: ${CUDA_VISIBLE_DEVICES:-none}, CPUs: ${SLURM_CPUS_PER_TASK}, data root: ${DATASET_ROOT}, resume: ${FCALIB_RESUME:-off}"
+echo "GPUs: ${CUDA_VISIBLE_DEVICES:-none}, CPUs: ${SLURM_CPUS_PER_TASK}, data root: ${DATASET_ROOT}, resume: ${FCALIB_RESUME:-off}, fusion: ${FCALIB_FUSION:-crossAttention}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
 [[ -f data/dataIndex.json ]] || { echo "data/dataIndex.json not found: build it with apptainer/run.sh index"; exit 1; }

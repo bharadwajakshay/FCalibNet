@@ -1,7 +1,19 @@
 import os
-# Token cross-attention with 2D positional encoding and match offsets (model/crossAttention.py).
-# Checkpoints of the earlier FCalib_w_RESNET_n_Crossattention runs do not load into this architecture.
-name = "FCalib_w_RESNET_n_PosCrossAttention"
+# Fusion of the LiDAR and camera feature maps:
+#   'crossAttention'  token cross-attention with 2D positional encoding and match offsets (model/crossAttention.py)
+#   'costVolume'      local cost volume + soft-argmax offsets (model/costVolume.py), ablation experiment
+# Override without editing this file: FCALIB_FUSION=costVolume (e.g. FCALIB_FUSION=costVolume sbatch ...)
+fusion = os.environ.get('FCALIB_FUSION', 'crossAttention')
+# Cost volume: projected channels and the largest displacement searched, (rows, columns) in feature cells.
+# At 224 x 740 input one column is ~3.6 deg of yaw, so 6 columns cover the +-20 deg de-calibration.
+costVolume = dict(corrChannels=256, maxDisplacement=(4, 6))
+# Each fusion is its own run: checkpoints, resume (FCALIB_RESUME=latest) and validation keep them apart.
+# Checkpoints of the earlier FCalib_w_RESNET_n_Crossattention runs do not load into these architectures.
+RUN_NAMES = {'crossAttention': "FCalib_w_RESNET_n_PosCrossAttention",
+             'costVolume': "FCalib_w_RESNET_n_CostVolume"}
+if fusion not in RUN_NAMES:
+    raise ValueError(f"config.fusion / FCALIB_FUSION must be one of {list(RUN_NAMES)}, got {fusion!r}")
+name = RUN_NAMES[fusion]
 mode = "Train" # Train / # Evaluate
 # Index built by src/dataprep/src/dataindex.py (default output: <repo>/data/dataIndex.json)
 datasetFile = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'dataIndex.json')

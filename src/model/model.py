@@ -9,11 +9,14 @@ from model.efficientNet import Conv2dNormActivation
 from collections import OrderedDict
 from torchinfo import summary
 from model.crossFeatureHighlight import crossFeatureHighlight
+from model.costVolume import costVolumeFusion
 import config
 
 class fCalibNet(nn.Module):
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, fusion=None, *args, **kwargs) -> None:
+        '''fusion: 'crossAttention' or 'costVolume' (default: config.fusion). Saved in checkpoints.'''
         super().__init__(*args, **kwargs)
+        self.fusion = fusion or config.fusion
 
         self.colorEfficientNet = torchvision.models.resnet50(weights=torchvision.models.ResNet50_Weights.DEFAULT)
         self.colorEfficientNet = torch.nn.Sequential(OrderedDict([*(list(self.colorEfficientNet.named_children())[:-2])]))
@@ -31,7 +34,13 @@ class fCalibNet(nn.Module):
         self.imageUpScaleNet = nn.Sequential(*[nn.ConvTranspose2d(2048,2048,kernel_size=(3,3),stride=(1,1)),nn.ConvTranspose2d(2048,1024,kernel_size=(3,3),stride=(1,1))])
 
         # self.featureAnalysis = featureAnalysis()
-        self.featureAnalysis = crossFeatureHighlight()
+        # Fusion of the LiDAR and camera feature maps; both variants output (B, 2048, H, W)
+        if self.fusion == 'crossAttention':
+            self.featureAnalysis = crossFeatureHighlight()
+        elif self.fusion == 'costVolume':
+            self.featureAnalysis = costVolumeFusion(**config.costVolume)
+        else:
+            raise ValueError(f"Unknown fusion {self.fusion!r}: use 'crossAttention' or 'costVolume'")
         self.featureMatching = crossFeatureMatching()
         
         # Regressor input size depends on the input resolution: find it with a dummy pass

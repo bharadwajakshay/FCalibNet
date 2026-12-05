@@ -413,7 +413,8 @@ def saveCheckPoint(model, optimizermodel, epoch, loss, scheduler, path):
         'model_state_dict': model.state_dict(),
         'optimizer_state_dict': optimizermodel.state_dict(),
         'scheduler_state_dict': scheduler.state_dict(),
-        'loss': loss
+        'loss': loss,
+        'fusion': getattr(model, 'fusion', None)    # which fusion module the weights belong to
     }
     torch.save(checkpoint,path)
 
