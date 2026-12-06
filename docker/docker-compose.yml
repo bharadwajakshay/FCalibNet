@@ -31,6 +31,7 @@ services:
       FCALIB_DATA_ROOT: /datasets             # index paths are relative to this
       FCALIB_FUSION: ${FCALIB_FUSION:-crossAttention}   # crossAttention | costVolume (see src/config.py)
       FCALIB_FLOWSUP: ${FCALIB_FLOWSUP:-1}                # 0: no matching supervision (see src/config.py)
+      FCALIB_BATCH_SIZE: ${FCALIB_BATCH_SIZE:-66}         # global batch (66 for 48 GB GPUs; 10 per 12 GB GPU)
     volumes:
       - ..:/workspace             # code, data/, checkpoints/, logs/
       - type: bind

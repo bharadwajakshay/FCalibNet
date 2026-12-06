@@ -46,7 +46,9 @@ scheduler = dict(
     step = [30,40]
 ) 
 training = dict(
-    batchSize = 66, # global batch: split across GPUs with DDP
+    # Global batch, split across GPUs with DDP. 66 fits 2x L40 (48 GB); 12 GB GPUs take 10 per GPU with the
+    # camera backbone training (peak ~9.9 GiB), e.g. FCALIB_BATCH_SIZE=30 on 3 GPUs
+    batchSize = int(os.environ.get('FCALIB_BATCH_SIZE', 66)),
     epoch = 50,
     learningRate = 0.001,
     beta0 = 0.9,
