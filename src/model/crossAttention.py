@@ -68,7 +68,8 @@ class crossAttention(nn.Module):
       which is the de-calibration (a yaw error is a horizontal offset everywhere).
 
     Inputs are token sequences (B, N, C) with their positional encodings (N, C) and normalized
-    positions (N, 2). Returns the updated LiDAR tokens and the per-head offsets (B, N, heads, 2).
+    positions (N, 2). Returns the updated LiDAR tokens, the per-head offsets (B, N, heads, 2) and the
+    per-head attention weights (B, heads, N_lidar, N_cam), which the matching supervision trains.
     '''
     def __init__(self, channels=1024, heads=8, ffnMultiplier=2, dropout=0.0):
         super().__init__()
@@ -96,7 +97,7 @@ class crossAttention(nn.Module):
 
         x = lidar + attended + self.offsetProjection(offsets.flatten(2))
         x = x + self.feedForward(self.normFeedForward(x))
-        return x, offsets
+        return x, offsets, weights
 
 
 def initAttentionWeights(module):

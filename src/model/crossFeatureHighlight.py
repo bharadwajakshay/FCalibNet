@@ -14,6 +14,10 @@ class crossFeatureHighlight(nn.Module):
     block also adds the per-head offset to where its match came from (see crossAttention).
     The attended LiDAR tokens go back to a (B, C, H, W) map and are concatenated with the
     LiDAR feature map: output (B, 2C, H, W), as before.
+
+    Also returns the matching of every layer, for the matching supervision (model/matchingLoss.py):
+        {'offsets': [(B, N, heads, 2)] per layer, normalized [-1, 1] grid units,
+         'attention': [(B, heads, N, N)] per layer, 'grid': (H, W)}
     '''
     def __init__(self, channels=1024, heads=8, layers=2, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -32,8 +36,11 @@ class crossFeatureHighlight(nn.Module):
 
         x = featureMapToTokens(lidar)
         cam = featureMapToTokens(image)
+        matching = {'offsets': [], 'attention': [], 'grid': (height, width)}
         for layer in self.attLayers:
-            x, _ = layer(x, cam, pos, pos, grid, grid)
+            x, offsets, weights = layer(x, cam, pos, pos, grid, grid)
+            matching['offsets'].append(offsets)
+            matching['attention'].append(weights)
 
         x = tokensToFeatureMap(self.normOut(x), height, width)
-        return torch.cat((x, lidar), dim=1)
+        return torch.cat((x, lidar), dim=1), matching

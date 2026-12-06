@@ -14,6 +14,19 @@ import config
 _debug = False
 
 
+def randomDecalibration(rng, rotationDeg, translationM):
+    '''Random SE(3): R = Rz Ry Rx, each Euler angle uniform in +-rotationDeg, each translation axis
+    uniform in +-translationM. Same convention as random_decalibration in src/dataprep/src/dataindex.py.'''
+    ax, ay, az = np.deg2rad(rng.uniform(-rotationDeg, rotationDeg, 3))
+    Rx = np.array([[1, 0, 0], [0, np.cos(ax), -np.sin(ax)], [0, np.sin(ax), np.cos(ax)]])
+    Ry = np.array([[np.cos(ay), 0, np.sin(ay)], [0, 1, 0], [-np.sin(ay), 0, np.cos(ay)]])
+    Rz = np.array([[np.cos(az), -np.sin(az), 0], [np.sin(az), np.cos(az), 0], [0, 0, 1]])
+    T = np.eye(4)
+    T[:3, :3] = Rz @ Ry @ Rx
+    T[:3, 3] = rng.uniform(-translationM, translationM, 3)
+    return T
+
+
 class dataLoader(Dataset):
     '''
     Reads samples from the index built by src/dataprep/src/dataindex.py.
@@ -27,9 +40,16 @@ class dataLoader(Dataset):
         lidarPoints  (N, 3)     N = config.lossPoints metric LiDAR-frame points that land on the
                                 depth image (sampled with replacement if fewer). Used by the loss
                                 and validation, which apply the transforms themselves.
-        deAlignTransMat  (4, 4) de-calibration applied on top of the ground truth (the network target)
+        deAlignTransMat  (4, 4) de-calibration applied on top of the ground truth (the network target).
+                                In 'train' mode with config.decalibration['resample'], drawn afresh at
+                                every load; otherwise the index's fixed one.
         alignTransMat    (4, 4) ground-truth LiDAR -> camera transform
         projMat          (3, 4) camera projection matrix rescaled to the resized image
+        flowImage    (3, H, W)  calibration flow, for supervising the feature matching: at each pixel of
+                                the depth image, where its LiDAR point really appears in the camera image
+                                (ground-truth projection) relative to where the depth image draws it:
+                                  0: du (pixels)   1: dv (pixels)   2: valid (1 = the ground-truth
+                                  projection is in front of the camera and inside the image)
 
     The network input cloud in the camera frame is  deAlignTransMat @ alignTransMat @ p.
     '''
@@ -53,6 +73,7 @@ class dataLoader(Dataset):
         self.lossPoints = config.lossPoints
         self.minDepth = config.minDepth
         self.mode = mode
+        self.resample = mode == 'train' and config.decalibration['resample']
 
         if self.data and 'split' in self.data[0]:
             # 'train' / 'val' / 'test' select a split ('evaluate' = 'test'); 'whole' keeps everything
@@ -77,6 +98,7 @@ class dataLoader(Dataset):
                      \t Image Dimensions: {self.colorImageHeight}x{self.colorImageWidth}\n \
                      \t Loss points per sample: {self.lossPoints}\n \
                      \t Mode: {mode}\n \
+                     \t De-calibration: {'resampled every load, ' + str(config.decalibration) if self.resample else 'fixed (index)'}\n \
                      \t Data Length: {len(self.data)}")
 
     def legacySplit(self, mode, reducedList, overfit):
@@ -124,11 +146,14 @@ class dataLoader(Dataset):
         scale = (self.colorImageWidth/srcWidth, self.colorImageHeight/srcHeight)
         return image, scale
 
-    def projectToDepthImage(self, points, intensity, transform, projMat, maxRange):
+    def projectToDepthImage(self, points, intensity, transform, projMat, maxRange, gtTransform):
         '''
         Projects LiDAR-frame points through transform (LiDAR -> camera) and projMat onto the
         image plane and rasterizes a sparse depth image, keeping the nearest point per pixel.
-        Returns the (3, H, W) depth image and the indices of the points that landed on it.
+        Also rasterizes the calibration flow: for the same pixels, the ground-truth projection
+        (through gtTransform) minus the projection through transform.
+        Returns the (3, H, W) depth image, the (3, H, W) flow image and the indices of the points
+        that landed on the depth image.
         '''
         height, width = self.colorImageHeight, self.colorImageWidth
 
@@ -147,14 +172,28 @@ class dataLoader(Dataset):
         visibleIdx = np.flatnonzero(visible)
 
         depthImage = np.zeros((3, height, width), dtype=np.float32)
+        flowImage = np.zeros((3, height, width), dtype=np.float32)
         if visibleIdx.size:
+            # Ground-truth projection of the visible points: where they really appear in the image
+            gtCam = points[visibleIdx] @ gtTransform[:3,:3].T + gtTransform[:3,3]
+            gtPix = np.concatenate((gtCam, np.ones((gtCam.shape[0],1))), axis=1) @ projMat.T
+            gtDepth = gtPix[:,2]
+            gtFront = gtDepth > self.minDepth
+            gtUV = np.zeros((visibleIdx.size, 2))
+            gtUV[gtFront] = gtPix[gtFront,:2]/gtDepth[gtFront,None]
+            flow = np.zeros((depth.size, 3), dtype=np.float32)
+            flow[visibleIdx,:2] = gtUV - pixels[visibleIdx,:2]/depth[visibleIdx,None]
+            flow[visibleIdx,2] = (gtFront & (gtUV[:,0] >= 0) & (gtUV[:,0] < width)
+                                  & (gtUV[:,1] >= 0) & (gtUV[:,1] < height))
+
             # Write far points first so the nearest point of each pixel is written last and wins
             order = visibleIdx[np.argsort(-depth[visibleIdx])]
             depthImage[0, v[order], u[order]] = depth[order]/maxRange
             depthImage[1, v[order], u[order]] = intensity[order]
             depthImage[2, v[order], u[order]] = 1.0
+            flowImage[:, v[order], u[order]] = flow[order].T
 
-        return depthImage, visibleIdx
+        return depthImage, flowImage, visibleIdx
 
     def sampleLossPoints(self, points, visibleIdx):
         # Fixed number of points per sample so batches stack. Validation always picks the same points.
@@ -184,7 +223,12 @@ class dataLoader(Dataset):
             intensity = intensity/intensity.max()
 
         alignTransMat = np.asarray(sample['alignTransMat'])
-        misAlignTransMat = np.asarray(sample['deAlignTransMat'])
+        if self.resample:
+            # Fresh entropy per call: differs across epochs, dataloader workers and GPUs
+            misAlignTransMat = randomDecalibration(np.random.default_rng(), config.decalibration['rotationDeg'],
+                                                   config.decalibration['translationM'])
+        else:
+            misAlignTransMat = np.asarray(sample['deAlignTransMat'])
 
         srcClrImg, (sx, sy) = self.readColorImage(trainImgFilename)
         colorImage = self.imgTensorPreProc(np.array(srcClrImg, dtype=np.float32)/255)
@@ -194,7 +238,8 @@ class dataLoader(Dataset):
 
         # Depth image of the de-calibrated cloud: this is what the network sees
         totalTransform = misAlignTransMat @ alignTransMat
-        depthImage, visibleIdx = self.projectToDepthImage(points, intensity, totalTransform, projectMat, maxRange)
+        depthImage, flowImage, visibleIdx = self.projectToDepthImage(points, intensity, totalTransform, projectMat,
+                                                                     maxRange, alignTransMat)
 
         lidarPoints = self.sampleLossPoints(points, visibleIdx)
 
@@ -203,4 +248,4 @@ class dataLoader(Dataset):
             renderLiDARImageOverLap(points.T, srcClrImg, totalTransform, projectMat, np.eye(4), "testoverlapDeCalib.png")
 
         return(colorImage, depthImage, np.float32(lidarPoints), np.float32(misAlignTransMat),
-               np.float32(alignTransMat), np.float32(projectMat))
+               np.float32(alignTransMat), np.float32(projectMat), flowImage)

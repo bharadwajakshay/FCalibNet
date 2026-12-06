@@ -30,7 +30,8 @@ class costVolumeFusion(nn.Module):
        match for each cell, sub-cell precise, in cells. Same sign as the attention offsets: where the
        camera content is relative to the LiDAR cell.
     4. A conv head fuses the costs, the offsets and the projected LiDAR features back to C channels.
-    Output: concatenation with the LiDAR feature map, (B, 2C, H, W), as crossFeatureHighlight.
+    Output: concatenation with the LiDAR feature map, (B, 2C, H, W), as crossFeatureHighlight, and None
+    for the matching (only the cross-attention's matching is supervised / evaluated).
     '''
     def __init__(self, channels=1024, corrChannels=256, maxDisplacement=(4, 6), *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -63,4 +64,4 @@ class costVolumeFusion(nn.Module):
         offsets = torch.einsum('bdhw,dk->bkhw', weights, self.displacementGrid.to(weights.dtype))  # (B, 2, H, W)
 
         x = self.fuse(torch.cat((cost, offsets, lidarProj), dim=1))
-        return torch.cat((x, lidar), dim=1)
+        return torch.cat((x, lidar), dim=1), None

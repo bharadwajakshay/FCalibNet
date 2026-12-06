@@ -48,10 +48,10 @@ class fCalibNet(nn.Module):
         self.eval()
         with torch.no_grad():
             featureLength = self.extractFeatures(torch.zeros(1,3,config.imageHeight,config.imageWidth),
-                                                 torch.zeros(1,3,config.imageHeight,config.imageWidth)).shape[-1]
+                                                 torch.zeros(1,3,config.imageHeight,config.imageWidth))[0].shape[-1]
         self.train()
 
-        self.transRegression = transRegression(featureLength)
+        self.transRegression = transRegression(featureLength, scale=config.translationScale)
         self.rotRegression = rotRegression(featureLength)
     
 
@@ -62,17 +62,23 @@ class fCalibNet(nn.Module):
         colorFeatureMap = self.imageUpScaleNet(colorFeatureMap)
 
         lidarFeatureMap = self.lidarEfficientNet(lidarImage)
+        lidarBackboneGrid = lidarFeatureMap.shape[2:]
         lidarFeatureMap = self.lidarUpScaleNet(lidarFeatureMap)
         
-        x = self.featureAnalysis(lidarFeatureMap, colorFeatureMap)
+        x, matching = self.featureAnalysis(lidarFeatureMap, colorFeatureMap)
+        if matching is not None:   # None for the cost volume
+            # Backbone grid before the up-scaling: the up-scaling adds cells around it (see matchingLoss.py)
+            matching['backboneGrid'] = tuple(lidarBackboneGrid)
         x = self.featureMatching(x)
         x = x.view(x.shape[0],x.shape[1],-1)
-        return x
+        return x, matching
 
-    def forward(self,colorImage, lidarImage):
-        x = self.extractFeatures(colorImage, lidarImage)
+    def forward(self, colorImage, lidarImage, returnMatching=False):
+        '''Returns [rot, trans]; with returnMatching=True also the fusion's matching (for the matching loss;
+        None for the cost volume).'''
+        x, matching = self.extractFeatures(colorImage, lidarImage)
         trans = self.transRegression(x)
         rot = self.rotRegression(x)
 
-        return([rot, trans])
+        return [rot, trans, matching] if returnMatching else [rot, trans]
         

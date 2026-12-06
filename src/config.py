@@ -5,7 +5,7 @@ import os
 # Override without editing this file: FCALIB_FUSION=costVolume (e.g. FCALIB_FUSION=costVolume sbatch ...)
 fusion = os.environ.get('FCALIB_FUSION', 'crossAttention')
 # Cost volume: projected channels and the largest displacement searched, (rows, columns) in feature cells.
-# At 224 x 740 input one column is ~3.6 deg of yaw, so 6 columns cover the +-20 deg de-calibration.
+# At 224 x 740 input one column is ~4.3 deg of yaw, so 6 columns (~26 deg) cover the +-20 deg de-calibration.
 costVolume = dict(corrChannels=256, maxDisplacement=(4, 6))
 # Each fusion is its own run: checkpoints, resume (FCALIB_RESUME=latest) and validation keep them apart.
 # Checkpoints of the earlier FCalib_w_RESNET_n_Crossattention runs do not load into these architectures.
@@ -56,10 +56,48 @@ training = dict(
     loadFromCheckpoint = False,
     momentum = 0.9
 )
+# De-calibration of the training samples (the network's target): each Euler angle uniform in +-rotationDeg,
+# each translation axis uniform in +-translationM.
+#   resample  True: a fresh random de-calibration every time a training sample is loaded, so no epoch sees
+#             the same perturbation twice (against memorizing the index's fixed ones). False: use the
+#             index's deAlignTransMat.
+# Validation always uses the fixed de-calibrations stored in its index: build valIndex.json with the same
+# limits (src/dataprep/src/valset.py -a 20 -l 1.0).
+decalibration = dict(rotationDeg=20.0, translationM=1.0, resample=True)
+# Translation regressor output: tanh x translationScale metres; above translationM so targets at the edge
+# of the range are reachable without saturating the tanh
+translationScale = 1.25 * decalibration['translationM']
+# Stop training when the validation distance (ED) has not improved for `patience` epochs, but not before
+# minEpochs (lets the warm-up and the camera-backbone unfreeze settle). patience None = never stop early.
+earlyStopping = dict(patience=6, minEpochs=15)
 # Pretrained camera backbone (ResNet50): frozen at first, trained from this epoch on (None = always frozen),
 # with its own learning rate. Its BatchNorm statistics stay fixed throughout.
-unfreezeImageEpoch = 25
+unfreezeImageEpoch = 5
 imageBackboneLR = 1e-4
+# Linear learning-rate warm-up, per iteration, on top of the scheduler:
+#   networkEpochs   the network's lr ramps from startFactor x to 1x over the first networkEpochs epochs
+#   backboneEpochs  the camera backbone's lr ramps likewise over the backboneEpochs epochs after it is
+#                   unfrozen, so the young heads' noisy gradients and Adam's empty moment estimates
+#                   do not wipe out the pretrained features
+#   0 = no warm-up
+warmup = dict(networkEpochs=2, backboneEpochs=3, startFactor=0.01)
+# Matching supervision (model/matchingLoss.py): the ground-truth calibration tells, for every LiDAR token,
+# which camera tokens hold the same points. Trains the cross-attention to find them directly:
+#   flowWeight       weight of the offset loss (SmoothL1, feature cells)        0 = off
+#   attentionWeight  weight of the attention cross-entropy                       0 = off
+#   supervisedHeads  heads supervised in each attention layer (the rest stay free for context)
+#   minPixels        depth-image pixels a LiDAR token needs to be supervised
+#   featureStride    input pixels per backbone feature cell (ResNet: 32)
+# Added to the pose loss. Validation logs the flow end-point error (cells) either way.
+# Cross-attention only: the cost-volume ablation trains on the pose loss alone (no matching output).
+matchingSupervision = dict(flowWeight=1.0, attentionWeight=1.0, supervisedHeads=4, minPixels=3, featureStride=32)
+matchingSupervised = fusion == 'crossAttention' and bool(matchingSupervision['flowWeight']
+                                                         or matchingSupervision['attentionWeight'])
+if matchingSupervised:
+    # Its own run: checkpoints and FCALIB_RESUME=latest stay apart from the unsupervised run
+    name += "_FlowSup"
+if decalibration['resample']:
+    name += f"_Resample{decalibration['rotationDeg']:g}deg{decalibration['translationM']:g}m"
 # DataLoader worker processes, used for both the training and the validation loader
 numWorkers = 12
 chkPointFileName = '2024_2_3_21:18_ED_2.0538178968429563.pth'
