@@ -30,8 +30,12 @@ class costVolumeFusion(nn.Module):
        match for each cell, sub-cell precise, in cells. Same sign as the attention offsets: where the
        camera content is relative to the LiDAR cell.
     4. A conv head fuses the costs, the offsets and the projected LiDAR features back to C channels.
-    Output: concatenation with the LiDAR feature map, (B, 2C, H, W), as crossFeatureHighlight, and None
-    for the matching (only the cross-attention's matching is supervised / evaluated).
+    Output: concatenation with the LiDAR feature map, (B, 2C, H, W), as crossFeatureHighlight, and the
+    matching in crossFeatureHighlight's format (one layer, one head), for the matching loss:
+        'offsets'    [(B, N, 1, 2)] soft-argmax offset, normalized [-1, 1] grid units
+        'attention'  [(B, 1, N, N)] the displacement softmax scattered onto the camera cells it scores
+                     (cells outside the window get 0)
+        'grid'       (H, W)
     '''
     def __init__(self, channels=1024, corrChannels=256, maxDisplacement=(4, 6), *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -64,4 +68,28 @@ class costVolumeFusion(nn.Module):
         offsets = torch.einsum('bdhw,dk->bkhw', weights, self.displacementGrid.to(weights.dtype))  # (B, 2, H, W)
 
         x = self.fuse(torch.cat((cost, offsets, lidarProj), dim=1))
-        return torch.cat((x, lidar), dim=1), None
+        return torch.cat((x, lidar), dim=1), self.matching(weights, offsets)
+
+    def windowIndex(self, height, width, device):
+        '''(N, D) flat camera-cell index of each LiDAR cell's displacements, and (N, D) inside-the-map mask.'''
+        key = (height, width, device)
+        if getattr(self, '_windowKey', None) != key:
+            qy, qx = torch.meshgrid(torch.arange(height, device=device), torch.arange(width, device=device),
+                                    indexing='ij')
+            grid = self.displacementGrid.to(device).long()                     # (D, 2) as (dx, dy)
+            cx = qx.flatten()[:, None] + grid[None, :, 0]
+            cy = qy.flatten()[:, None] + grid[None, :, 1]
+            inside = (cx >= 0) & (cx < width) & (cy >= 0) & (cy < height)
+            self._window = ((cy * width + cx).clamp(0, height * width - 1) * inside, inside)
+            self._windowKey = key
+        return self._window
+
+    def matching(self, weights, offsets):
+        B, D, height, width = weights.shape
+        N = height * width
+        index, inside = self.windowIndex(height, width, weights.device)
+        perCell = weights.flatten(2).transpose(1, 2) * inside                  # (B, N, D)
+        attention = weights.new_zeros(B, N, N).scatter_add_(2, index.expand(B, N, D), perCell)
+        scale = offsets.new_tensor([max(width - 1, 1) / 2, max(height - 1, 1) / 2])
+        normalized = offsets.flatten(2).transpose(1, 2) / scale                # cells -> [-1, 1] grid units
+        return {'offsets': [normalized[:, :, None]], 'attention': [attention[:, None]], 'grid': (height, width)}

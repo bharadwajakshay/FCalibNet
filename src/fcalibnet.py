@@ -304,7 +304,7 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
     # Supervision of the attention's matching with the ground-truth calibration flow (config.matchingSupervision)
     supervision = config.matchingSupervision
     matchLoss = matchingLoss(**supervision) if config.matchingSupervised else None
-    logging.info(f"Matching supervision: {supervision if matchLoss is not None else f'off (fusion {config.fusion})'}")
+    logging.info(f"Matching supervision: {supervision if matchLoss is not None else 'off'}")
 
     # Two parameter groups: the network, and the pretrained camera backbone with its own learning rate.
     # The backbone is in the optimizer from the start with lr 0 while frozen (no gradients, so no
@@ -579,10 +579,9 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
                       f"\t Translation: x={meanTransErr[0]:3f}m, y={meanTransErr[1]:3f}m, z={meanTransErr[2]:3f}m")
             print(errMsg)
             logging.info(errMsg)
-            if not np.isnan(flowEPE).all():   # NaN throughout for the cost volume (no matching output)
-                epeMsg = f"Validation flow end-point error: {np.nanmean(flowEPE):.3f} feature cells (attention matching)"
-                print(epeMsg)
-                logging.info(epeMsg)
+            epeMsg = f"Validation flow end-point error: {np.nanmean(flowEPE):.3f} feature cells ({config.fusion} matching)"
+            print(epeMsg)
+            logging.info(epeMsg)
 
             # Checkpoints hold the unwrapped model, so they load with or without DDP
             if improved:

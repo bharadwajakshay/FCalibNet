@@ -82,17 +82,24 @@ imageBackboneLR = 1e-4
 #   0 = no warm-up
 warmup = dict(networkEpochs=2, backboneEpochs=3, startFactor=0.01)
 # Matching supervision (model/matchingLoss.py): the ground-truth calibration tells, for every LiDAR token,
-# which camera tokens hold the same points. Trains the cross-attention to find them directly:
+# which camera tokens hold the same points. Trains the fusion's matching to find them directly, for both
+# fusions (same loss, so the ablation compares the fusion, not the supervision):
 #   flowWeight       weight of the offset loss (SmoothL1, feature cells)        0 = off
-#   attentionWeight  weight of the attention cross-entropy                       0 = off
-#   supervisedHeads  heads supervised in each attention layer (the rest stay free for context)
+#                    cross-attention: per-head soft-argmax offsets; cost volume: its soft-argmax offset
+#   attentionWeight  weight of the matching cross-entropy                       0 = off
+#                    cross-attention: attention over all camera tokens; cost volume: softmax over its
+#                    displacement window (true matches outside the window cannot be scored)
+#   supervisedHeads  heads supervised in each attention layer (the rest stay free for context; the
+#                    cost volume has one)
 #   minPixels        depth-image pixels a LiDAR token needs to be supervised
 #   featureStride    input pixels per backbone feature cell (ResNet: 32)
 # Added to the pose loss. Validation logs the flow end-point error (cells) either way.
-# Cross-attention only: the cost-volume ablation trains on the pose loss alone (no matching output).
+# Switch off without editing this file: FCALIB_FLOWSUP=0 (e.g. the unsupervised cross-attention arm of the
+# ablation:  FCALIB_FLOWSUP=0 sbatch apptainer/train_arc.slurm)
 matchingSupervision = dict(flowWeight=1.0, attentionWeight=1.0, supervisedHeads=4, minPixels=3, featureStride=32)
-matchingSupervised = fusion == 'crossAttention' and bool(matchingSupervision['flowWeight']
-                                                         or matchingSupervision['attentionWeight'])
+if os.environ.get('FCALIB_FLOWSUP', '1').strip().lower() in ('0', 'false', 'no', 'off'):
+    matchingSupervision.update(flowWeight=0.0, attentionWeight=0.0)
+matchingSupervised = bool(matchingSupervision['flowWeight'] or matchingSupervision['attentionWeight'])
 if matchingSupervised:
     # Its own run: checkpoints and FCALIB_RESUME=latest stay apart from the unsupervised run
     name += "_FlowSup"

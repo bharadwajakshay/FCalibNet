@@ -63,7 +63,8 @@ def matchingTargets(flowImage, grid, backboneGrid, stride, minPixels, withDistri
 
 class matchingLoss(nn.Module):
     '''
-    Supervises the cross-attention's matching with the ground-truth calibration flow, so it has to
+    Supervises the fusion's matching (cross-attention or cost volume, same format) with the
+    ground-truth calibration flow, so it has to
     find, for each LiDAR token, the camera tokens of the same points (not only regress a pose):
 
         flow       SmoothL1 between each supervised head's offset and the true offset (cells)
