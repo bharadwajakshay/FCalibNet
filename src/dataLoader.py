@@ -14,6 +14,19 @@ import config
 _debug = False
 
 
+def randomDecalibration(rng, rotationDeg, translationM):
+    '''Random SE(3): R = Rz Ry Rx, each Euler angle uniform in +-rotationDeg, each translation axis
+    uniform in +-translationM. Same convention as random_decalibration in src/dataprep/src/dataindex.py.'''
+    ax, ay, az = np.deg2rad(rng.uniform(-rotationDeg, rotationDeg, 3))
+    Rx = np.array([[1, 0, 0], [0, np.cos(ax), -np.sin(ax)], [0, np.sin(ax), np.cos(ax)]])
+    Ry = np.array([[np.cos(ay), 0, np.sin(ay)], [0, 1, 0], [-np.sin(ay), 0, np.cos(ay)]])
+    Rz = np.array([[np.cos(az), -np.sin(az), 0], [np.sin(az), np.cos(az), 0], [0, 0, 1]])
+    T = np.eye(4)
+    T[:3, :3] = Rz @ Ry @ Rx
+    T[:3, 3] = rng.uniform(-translationM, translationM, 3)
+    return T
+
+
 class dataLoader(Dataset):
     '''
     Reads samples from the index built by src/dataprep/src/dataindex.py.
@@ -27,7 +40,9 @@ class dataLoader(Dataset):
         lidarPoints  (N, 3)     N = config.lossPoints metric LiDAR-frame points that land on the
                                 depth image (sampled with replacement if fewer). Used by the loss
                                 and validation, which apply the transforms themselves.
-        deAlignTransMat  (4, 4) de-calibration applied on top of the ground truth (the network target)
+        deAlignTransMat  (4, 4) de-calibration applied on top of the ground truth (the network target).
+                                In 'train' mode with config.decalibration['resample'], drawn afresh at
+                                every load; otherwise the index's fixed one.
         alignTransMat    (4, 4) ground-truth LiDAR -> camera transform
         projMat          (3, 4) camera projection matrix rescaled to the resized image
         flowImage    (3, H, W)  calibration flow, for supervising the feature matching: at each pixel of
@@ -58,6 +73,7 @@ class dataLoader(Dataset):
         self.lossPoints = config.lossPoints
         self.minDepth = config.minDepth
         self.mode = mode
+        self.resample = mode == 'train' and config.decalibration['resample']
 
         if self.data and 'split' in self.data[0]:
             # 'train' / 'val' / 'test' select a split ('evaluate' = 'test'); 'whole' keeps everything
@@ -82,6 +98,7 @@ class dataLoader(Dataset):
                      \t Image Dimensions: {self.colorImageHeight}x{self.colorImageWidth}\n \
                      \t Loss points per sample: {self.lossPoints}\n \
                      \t Mode: {mode}\n \
+                     \t De-calibration: {'resampled every load, ' + str(config.decalibration) if self.resample else 'fixed (index)'}\n \
                      \t Data Length: {len(self.data)}")
 
     def legacySplit(self, mode, reducedList, overfit):
@@ -206,7 +223,12 @@ class dataLoader(Dataset):
             intensity = intensity/intensity.max()
 
         alignTransMat = np.asarray(sample['alignTransMat'])
-        misAlignTransMat = np.asarray(sample['deAlignTransMat'])
+        if self.resample:
+            # Fresh entropy per call: differs across epochs, dataloader workers and GPUs
+            misAlignTransMat = randomDecalibration(np.random.default_rng(), config.decalibration['rotationDeg'],
+                                                   config.decalibration['translationM'])
+        else:
+            misAlignTransMat = np.asarray(sample['deAlignTransMat'])
 
         srcClrImg, (sx, sy) = self.readColorImage(trainImgFilename)
         colorImage = self.imgTensorPreProc(np.array(srcClrImg, dtype=np.float32)/255)

@@ -193,7 +193,7 @@ class getLoss(nn.Module):
 
             traces = R_diffs.diagonal(dim1=-2, dim2=-1).sum(-1)
             dists = torch.acos(torch.clamp((traces - 1) / 2, -1 + eps, 1 - eps))
-            dists = dists.sum()
+            dists = dists.mean()   # per sample, like the other terms (a sum scaled with the batch size)
             lossweight = self.lossWeight[self.loss.index("GEODESIC")]
             geodesicLoss = dists * lossweight
         else:

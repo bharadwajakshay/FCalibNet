@@ -42,7 +42,7 @@ class fCalibNet(nn.Module):
                                                  torch.zeros(1,3,config.imageHeight,config.imageWidth))[0].shape[-1]
         self.train()
 
-        self.transRegression = transRegression(featureLength)
+        self.transRegression = transRegression(featureLength, scale=config.translationScale)
         self.rotRegression = rotRegression(featureLength)
     
 

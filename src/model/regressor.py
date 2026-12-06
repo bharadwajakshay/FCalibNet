@@ -2,9 +2,12 @@ import torch.nn as nn
 import torch
 
 class transRegression(nn.Module):
-    
-    def __init__(self, featureLength, *args, **kwargs) -> None:
+    '''Translation (metres): tanh x scale. The scale is a buffer saved with the model; checkpoints from
+    before it existed load with scale 1 (their training range).'''
+
+    def __init__(self, featureLength, scale=1.0, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.register_buffer('scale', torch.tensor(float(scale)))
     
         channels = 128
     
@@ -26,11 +29,15 @@ class transRegression(nn.Module):
         x = self.Relu(x)
         x = torch.flatten(x,start_dim=1)
         x = self.fc(x)
-        x = self.tanH(x)
-        
+        x = self.tanH(x) * self.scale
+
         return(x)
-    
-    
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        state_dict.setdefault(prefix + 'scale', torch.tensor(1.0))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
 class rotRegression(nn.Module):
     
     def __init__(self, featureLength, *args, **kwargs) -> None:

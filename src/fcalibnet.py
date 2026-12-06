@@ -97,6 +97,28 @@ def bestSavedDistance():
     return best
 
 
+def bestSavedEpoch():
+    # Epoch of the best (lowest ED) inference checkpoint of this run name, -1 if none
+    best, bestEpoch = None, -1
+    for path in glob.glob(os.path.join(config.checkpointDir, f'{config.name}-*-ED-*-Inference.pth')):
+        try:
+            stem = os.path.basename(path)
+            ed = float(stem.rsplit('-ED-', 1)[1].split('-Inference')[0])
+            epoch = int(stem.rsplit('-Epoch-', 1)[1].split('-')[0])
+        except (ValueError, IndexError):
+            continue
+        if best is None or ed < best:
+            best, bestEpoch = ed, epoch
+    return bestEpoch
+
+
+def earlyStop(epoch, bestEpoch):
+    # True when training should stop after `epoch` (see config.earlyStopping)
+    patience = config.earlyStopping['patience']
+    return (patience is not None and epoch + 1 >= config.earlyStopping['minEpochs']
+            and epoch - bestEpoch >= patience)
+
+
 def imageBackboneTrainable(epoch):
     # The pretrained camera backbone is trained from config.unfreezeImageEpoch on (None: never)
     return config.unfreezeImageEpoch is not None and epoch >= config.unfreezeImageEpoch
@@ -109,6 +131,23 @@ def setImageBackboneTrainable(rawModel, optimizer, trainable):
         for group in optimizer.param_groups:
             if group.get('name') == 'imageBackbone':
                 group['lr'] = config.imageBackboneLR if trainable else 0.0
+
+
+def warmupFactor(progress, epochs):
+    # Linear warm-up: config.warmup['startFactor'] at progress 0 (in epochs) up to 1 at progress `epochs`
+    if not epochs or progress >= epochs:
+        return 1.0
+    start = config.warmup['startFactor']
+    return start + (1.0 - start) * max(progress, 0.0) / epochs
+
+
+def groupWarmupFactor(group, progress):
+    # The network warms up from epoch 0, the camera backbone from the epoch it is unfrozen
+    if group.get('name') == 'imageBackbone':
+        if config.unfreezeImageEpoch is None:
+            return 1.0
+        return warmupFactor(progress - config.unfreezeImageEpoch, config.warmup['backboneEpochs'])
+    return warmupFactor(progress, config.warmup['networkEpochs'])
 
 
 def numWorkersPerProcess(worldSize):
@@ -369,7 +408,10 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
 
     # Best validation distance so far: when resuming, continue from the best saved *Inference.pth
     monitorDist = bestSavedDistance() if checkpoint is not None else 10000000
-    logging.info(f"Best validation distance so far: {monitorDist}")
+    # Early stopping: the epoch of the best validation distance (restored from the checkpoints on resume)
+    bestEpoch = bestSavedEpoch() if checkpoint is not None else -1
+    logging.info(f"Best validation distance so far: {monitorDist} (epoch {bestEpoch}). "
+                 f"Early stopping: {config.earlyStopping}")
     previousfilePath = None
     logging.info("Starting to train the network")
 
@@ -380,6 +422,10 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             record_shapes=False)
 
     meanLossArray = []
+    if checkpoint is not None and earlyStop(startEpoch - 1, bestEpoch):
+        # A chained job resuming a run that already stopped early: nothing left to train
+        logging.info(f"Run already stopped early at epoch {startEpoch - 1} (best epoch {bestEpoch}). Nothing to do.")
+        return
     for epochs in range(startEpoch,config.training['epoch']):
         epochStartTime = time.time()
 
@@ -420,8 +466,21 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
         lossValueArray = []
         # Matching-loss terms and flow end-point error per batch (averaged over GPUs), for the log
         matchStats = {'flow': [], 'attention': [], 'epe': []}
+        # The scheduler owns these learning rates; the warm-up scales them per iteration and they are
+        # restored after the epoch, before the scheduler steps (and before checkpointing)
+        scheduledLRs = [group['lr'] for group in optimizer.param_groups]
+        warmupLogged = False
         for dataBatch, data in tqdm(enumerate(trainingDataLoader,0),total=len(trainingDataLoader), disable=not isMain):
             optimizer.zero_grad(set_to_none=True)
+
+            progress = epochs + dataBatch / len(trainingDataLoader)
+            factors = [groupWarmupFactor(group, progress) for group in optimizer.param_groups]
+            for group, lr, factor in zip(optimizer.param_groups, scheduledLRs, factors):
+                group['lr'] = lr * factor
+            if not warmupLogged and any(f < 1.0 for f in factors):
+                warmupLogged = True
+                logging.info("Warm-up at the start of the epoch: " + ', '.join(
+                    f"{g.get('name', i)} {g['lr']:g}" for i, g in enumerate(optimizer.param_groups)))
 
             colorImage, depthImage, lidarPoints, gtTransfrom, initAlignTransform, projectionMat, flowImage = data
 
@@ -457,6 +516,9 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             if distributed:
                 dist.all_reduce(lossReport, op=dist.ReduceOp.AVG)
             lossValueArray.append(float(lossReport.cpu()))
+
+        for group, lr in zip(optimizer.param_groups, scheduledLRs):
+            group['lr'] = lr
 
         # Keep track of mean loss
         meanLossArray.append(sum(lossValueArray)/len(lossValueArray))
@@ -498,6 +560,12 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
         else:
             scheduler.step()
 
+        # Same on every rank: the validation arrays are gathered on all of them
+        improved = monitorDist > np.mean(eucledianDist)
+        if improved:
+            monitorDist = np.mean(eucledianDist)
+            bestEpoch = epochs
+
         if isMain:
             print(f"Mean loss value = {meanLossArray[-1]}")
             logging.info((f"Mean loss value = {meanLossArray[-1]}"))
@@ -515,9 +583,7 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             logging.info(epeMsg)
 
             # Checkpoints hold the unwrapped model, so they load with or without DDP
-            if monitorDist > np.mean(eucledianDist):
-
-                monitorDist = np.mean(eucledianDist)
+            if improved:
                 os.makedirs(config.checkpointDir, exist_ok=True)
                 timeStamp = datetime.now()
                 checkPointFileName = '-'.join((config.name, str(timeStamp.date()),
@@ -544,6 +610,14 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             if not previousfilePath == None:
                 os.remove(previousfilePath)
             previousfilePath = checkPointFilePath
+
+        if earlyStop(epochs, bestEpoch):
+            msg = (f"Early stopping at epoch {epochs}: validation distance has not improved for {epochs - bestEpoch} "
+                   f"epochs (best {monitorDist:.6f} at epoch {bestEpoch})")
+            logging.info(msg)
+            if isMain:
+                print(msg)
+            break
 
     if isMain:
         # Write losses to csv
