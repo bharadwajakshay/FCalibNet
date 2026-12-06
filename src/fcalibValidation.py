@@ -5,6 +5,7 @@ from scipy.spatial.transform import Rotation as R
 import numpy as np
 from tqdm import tqdm
 import config
+from model.matchingLoss import matchingLoss
 
 def valitation(model, dataLoader, device, showProgress=True):
     # The loader drops the last incomplete batch, so every batch has dataLoader.batch_size samples
@@ -15,17 +16,22 @@ def valitation(model, dataLoader, device, showProgress=True):
     eulerAngle = np.empty((nSamples,3))
     translationGT = np.empty((nSamples,3))
     eulerAngleGT = np.empty((nSamples,3))
+    # Flow end-point error (feature cells) of the attention's matching, per sample
+    flowEPE = np.empty(nSamples)
+    epeOnly = matchingLoss(**{**config.matchingSupervision, 'attentionWeight': 0})
 
     for dataBatch, data in tqdm(enumerate(dataLoader,0),total=len(dataLoader),disable=not showProgress):
         
-        colorImage, depthImage, lidarPoints, gtTransfrom, initAlignTransform, projectionMat = data
+        colorImage, depthImage, lidarPoints, gtTransfrom, initAlignTransform, projectionMat, flowImage = data
         colorImage = colorImage.to(device)
         depthImage = depthImage.to(device)
         lidarPoints = lidarPoints.to(device)
         projectionMat = projectionMat.to(device)
         gtTransfrom = gtTransfrom.to(device)
         initAlignTransform = initAlignTransform.to(device)
-        [predRot, predTrans] = model(colorImage, depthImage)
+        [predRot, predTrans, matching] = model(colorImage, depthImage, returnMatching=True)
+        _, stats = epeOnly(matching, flowImage.to(device))
+        flowEPE[dataBatch*colorImage.shape[0]:(dataBatch+1)*colorImage.shape[0]] = stats['epe'].cpu().numpy()
 
    
         # Ground-truth aligned points and the de-calibrated points the network sees (camera frame, metres)
@@ -74,5 +80,6 @@ def valitation(model, dataLoader, device, showProgress=True):
     absoluteAngularError = np.abs(eulerAngleGT - eulerAngle)
     absoluteTranslationError = np.abs(translationGT - translation)
         
-    return(simpleDistanceSE3,eucledianDistance, translation, eulerAngle, absoluteAngularError, absoluteTranslationError)    
+    return(simpleDistanceSE3,eucledianDistance, translation, eulerAngle, absoluteAngularError, absoluteTranslationError,
+           flowEPE)    
         

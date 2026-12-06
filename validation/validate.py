@@ -166,7 +166,7 @@ def run_pass(model, dataset, device, batch_size, workers, desc):
     loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=False,
                                          num_workers=workers, pin_memory=device.type == 'cuda')
     T_pred, before, after = [], [], []
-    for colorImage, depthImage, lidarPoints, T_in, align, _ in tqdm(loader, desc=desc):
+    for colorImage, depthImage, lidarPoints, T_in, align, *_ in tqdm(loader, desc=desc):
         predRot, predTrans = model(colorImage.to(device), depthImage.to(device))
         T = np.tile(np.eye(4), (len(predRot), 1, 1))
         T[:, :3, :3] = quaternion_to_matrix(predRot).double().cpu().numpy()

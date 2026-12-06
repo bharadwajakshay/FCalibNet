@@ -48,6 +48,18 @@ training = dict(
 # with its own learning rate. Its BatchNorm statistics stay fixed throughout.
 unfreezeImageEpoch = 25
 imageBackboneLR = 1e-4
+# Matching supervision (model/matchingLoss.py): the ground-truth calibration tells, for every LiDAR token,
+# which camera tokens hold the same points. Trains the cross-attention to find them directly:
+#   flowWeight       weight of the offset loss (SmoothL1, feature cells)        0 = off
+#   attentionWeight  weight of the attention cross-entropy                       0 = off
+#   supervisedHeads  heads supervised in each attention layer (the rest stay free for context)
+#   minPixels        depth-image pixels a LiDAR token needs to be supervised
+#   featureStride    input pixels per backbone feature cell (ResNet: 32)
+# Added to the pose loss. Validation logs the flow end-point error (cells) either way.
+matchingSupervision = dict(flowWeight=1.0, attentionWeight=1.0, supervisedHeads=4, minPixels=3, featureStride=32)
+if matchingSupervision['flowWeight'] or matchingSupervision['attentionWeight']:
+    # Its own run: checkpoints and FCALIB_RESUME=latest stay apart from the unsupervised run
+    name += "_FlowSup"
 # DataLoader worker processes, used for both the training and the validation loader
 numWorkers = 12
 chkPointFileName = '2024_2_3_21:18_ED_2.0538178968429563.pth'

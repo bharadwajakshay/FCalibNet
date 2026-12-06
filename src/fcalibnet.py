@@ -31,6 +31,7 @@ import logging
 import csv
 
 from model.loss import getLoss
+from model.matchingLoss import matchingLoss
 
 # Optimization and debug parameters
 
@@ -260,6 +261,10 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             logging.info(f"{torch.cuda.device_count()} GPUS found. Enabling Model parallel training")
 
     loss = getLoss(device=device).to(device)
+    # Supervision of the attention's matching with the ground-truth calibration flow (config.matchingSupervision)
+    supervision = config.matchingSupervision
+    matchLoss = matchingLoss(**supervision) if (supervision['flowWeight'] or supervision['attentionWeight']) else None
+    logging.info(f"Matching supervision: {supervision if matchLoss is not None else 'off'}")
 
     # Two parameter groups: the network, and the pretrained camera backbone with its own learning rate.
     # The backbone is in the optimizer from the start with lr 0 while frozen (no gradients, so no
@@ -413,10 +418,12 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             prof.start()
         #  get your data
         lossValueArray = []
+        # Matching-loss terms and flow end-point error per batch (averaged over GPUs), for the log
+        matchStats = {'flow': [], 'attention': [], 'epe': []}
         for dataBatch, data in tqdm(enumerate(trainingDataLoader,0),total=len(trainingDataLoader), disable=not isMain):
             optimizer.zero_grad(set_to_none=True)
 
-            colorImage, depthImage, lidarPoints, gtTransfrom, initAlignTransform, projectionMat = data
+            colorImage, depthImage, lidarPoints, gtTransfrom, initAlignTransform, projectionMat, flowImage = data
 
             colorImage = colorImage.to(device, non_blocking=True)
             depthImage = depthImage.to(device, non_blocking=True)
@@ -424,10 +431,22 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             gtTransfrom = gtTransfrom.to(device, non_blocking=True)
             lidarPoints = lidarPoints.to(device, non_blocking=True)
 
-            [predRot, predTrans] = model(colorImage, depthImage)
+            if matchLoss is not None:
+                [predRot, predTrans, matching] = model(colorImage, depthImage, returnMatching=True)
+            else:
+                [predRot, predTrans] = model(colorImage, depthImage)
 
             lossVal = loss([predRot, predTrans], colorImage, depthImage, lidarPoints,
                            gtTransfrom, initAlignTransform, projectionMat)
+
+            if matchLoss is not None:
+                matchVal, stats = matchLoss(matching, flowImage.to(device, non_blocking=True))
+                lossVal = lossVal + matchVal
+                batchStats = torch.stack((stats['flow'], stats['attention'], torch.nanmean(stats['epe'])))
+                if distributed:
+                    dist.all_reduce(batchStats, op=dist.ReduceOp.AVG)
+                for key, value in zip(('flow', 'attention', 'epe'), batchStats.tolist()):
+                    matchStats[key].append(value)
 
             lossVal.backward()
 
@@ -441,6 +460,11 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
 
         # Keep track of mean loss
         meanLossArray.append(sum(lossValueArray)/len(lossValueArray))
+        if matchStats['flow'] and isMain:
+            msg = (f"Matching (training): flow loss {np.mean(matchStats['flow']):.4f}, attention loss "
+                   f"{np.mean(matchStats['attention']):.4f}, flow end-point error {np.nanmean(matchStats['epe']):.3f} cells")
+            print(msg)
+            logging.info(msg)
 
         if isMain:
             # Write losses to csv
@@ -461,7 +485,7 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
             validationStartTime = time.time()
             logging.info("Setting model to evaluation mode.")
             model.eval()
-            SE3Dist, eucledianDist, translation, eulerAngle, absEulerAngleErr, absTranslationErr = gatherArrays(
+            SE3Dist, eucledianDist, translation, eulerAngle, absEulerAngleErr, absTranslationErr, flowEPE = gatherArrays(
                 valitation(model, validatingDataLoader, device, showProgress=isMain), distributed)
             validationEndTime = time.time()
             logging.info(f"Validation elapsed time: {(validationEndTime - validationStartTime)/60.0:3f} mins")
@@ -486,6 +510,9 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
                       f"\t Translation: x={meanTransErr[0]:3f}m, y={meanTransErr[1]:3f}m, z={meanTransErr[2]:3f}m")
             print(errMsg)
             logging.info(errMsg)
+            epeMsg = f"Validation flow end-point error: {np.nanmean(flowEPE):.3f} feature cells (attention matching)"
+            print(epeMsg)
+            logging.info(epeMsg)
 
             # Checkpoints hold the unwrapped model, so they load with or without DDP
             if monitorDist > np.mean(eucledianDist):
