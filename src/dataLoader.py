@@ -45,6 +45,9 @@ class dataLoader(Dataset):
                                 every load; otherwise the index's fixed one.
         alignTransMat    (4, 4) ground-truth LiDAR -> camera transform
         projMat          (3, 4) camera projection matrix rescaled to the resized image
+
+    In 'train' mode, KITTI samples use a random camera of config.trainCameras (image_2 / image_3) at every
+    load: the image from that camera's folder, the projection matrix from the sequence's calib.txt.
         flowImage    (3, H, W)  calibration flow, for supervising the feature matching: at each pixel of
                                 the depth image, where its LiDAR point really appears in the camera image
                                 (ground-truth projection) relative to where the depth image draws it:
@@ -74,6 +77,9 @@ class dataLoader(Dataset):
         self.minDepth = config.minDepth
         self.mode = mode
         self.resample = mode == 'train' and config.decalibration['resample']
+        # Random KITTI camera per load (training only)
+        self.cameras = list(config.trainCameras) if mode == 'train' else None
+        self._projCache = {}
 
         if self.data and 'split' in self.data[0]:
             # 'train' / 'val' / 'test' select a split ('evaluate' = 'test'); 'whole' keeps everything
@@ -87,6 +93,9 @@ class dataLoader(Dataset):
         else:
             self.legacySplit(mode, reducedList, overfit)
 
+        if self.cameras and self.data:
+            self.checkCameras()
+
         # Define preprocessing Pipeline (the image is resized with OpenCV before this)
         self.imgTensorPreProc = transforms.Compose([
             transforms.ToTensor(),
@@ -98,8 +107,60 @@ class dataLoader(Dataset):
                      \t Image Dimensions: {self.colorImageHeight}x{self.colorImageWidth}\n \
                      \t Loss points per sample: {self.lossPoints}\n \
                      \t Mode: {mode}\n \
+                     \t Cameras: {'random of ' + ', '.join(self.cameras) + ' per load (KITTI)' if self.cameras else 'index'}\n \
                      \t De-calibration: {'resampled every load, ' + str(config.decalibration) if self.resample else 'fixed (index)'}\n \
                      \t Data Length: {len(self.data)}")
+
+    @staticmethod
+    def kittiCamera(imageFP):
+        ''''image_2' / 'image_3' for a KITTI colour image path, else None.'''
+        parts = imageFP.replace('\\', '/').split('/')
+        return parts[-2] if len(parts) >= 2 and parts[-2] in ('image_2', 'image_3') else None
+
+    def kittiProjection(self, sequenceDir, camera):
+        '''P2 / P3 (3, 4) of a KITTI sequence, read from its calib.txt (cached).'''
+        key = (sequenceDir, camera)
+        if key not in self._projCache:
+            calibFP = os.path.join(self.dataRoot, sequenceDir, 'calib.txt')
+            row = 'P' + camera[-1] + ':'
+            with open(calibFP) as f:
+                values = [line.split()[1:] for line in f if line.startswith(row)]
+            if not values:
+                raise ValueError(f"{calibFP} has no {row[:-1]} (needed for {camera})")
+            self._projCache[key] = np.asarray(values[0], dtype=np.float64).reshape(3, 4)
+        return self._projCache[key]
+
+    def sampleCamera(self, sample):
+        '''Image path and (3, 4) projection matrix of the camera this load uses.'''
+        imageFP, projMat = sample['leftImageFP'], np.asarray(sample['leftProjMat'])
+        current = self.kittiCamera(imageFP) if self.cameras else None
+        if current is None:
+            return imageFP, projMat
+        camera = self.cameras[np.random.default_rng().integers(len(self.cameras))]
+        if camera == current:
+            return imageFP, projMat
+        imageDir = os.path.dirname(imageFP)
+        imageFP = os.path.join(os.path.dirname(imageDir), camera, os.path.basename(imageFP))
+        return imageFP, self.kittiProjection(os.path.dirname(os.path.dirname(imageFP)), camera)
+
+    def checkCameras(self):
+        # Fail at start-up, not hours into an epoch, when a sequence lacks a camera's images or calibration
+        missing = []
+        for sequenceDir in sorted({os.path.dirname(os.path.dirname(s['leftImageFP'])) for s in self.data
+                                   if self.kittiCamera(s['leftImageFP'])}):
+            for camera in self.cameras:
+                if not os.path.isdir(os.path.join(self.dataRoot, sequenceDir, camera)):
+                    missing.append(f"{sequenceDir}/{camera}/")
+                else:
+                    try:
+                        self.kittiProjection(sequenceDir, camera)
+                    except (OSError, ValueError) as error:
+                        missing.append(str(error))
+        if missing:
+            raise FileNotFoundError(f"Training cameras {self.cameras} need, under {self.dataRoot}: "
+                                    + '; '.join(missing[:10]) + (' ...' if len(missing) > 10 else '')
+                                    + ". Unpack data_odometry_color.zip (both cameras) or set "
+                                      "FCALIB_TRAIN_CAMERAS=image_2.")
 
     def legacySplit(self, mode, reducedList, overfit):
         # Older index files have no split field: split by position in the list
@@ -206,7 +267,8 @@ class dataLoader(Dataset):
 
         sample = self.data[key]
 
-        trainImgFilename = os.path.join(self.dataRoot, sample['leftImageFP'])
+        imageFP, sampleProjMat = self.sampleCamera(sample)
+        trainImgFilename = os.path.join(self.dataRoot, imageFP)
         pointCldFilename = os.path.join(self.dataRoot, sample['pointCldFP'])
 
         # x, y, z, intensity (nuScenes / Lyft files carry a 5th ring-index value)
@@ -234,7 +296,7 @@ class dataLoader(Dataset):
         colorImage = self.imgTensorPreProc(np.array(srcClrImg, dtype=np.float32)/255)
 
         # The projection matrix follows the image resize: scale the u and v rows
-        projectMat = np.diag([sx, sy, 1.0]) @ np.asarray(sample['leftProjMat'])
+        projectMat = np.diag([sx, sy, 1.0]) @ sampleProjMat
 
         # Depth image of the de-calibrated cloud: this is what the network sees
         totalTransform = misAlignTransMat @ alignTransMat

@@ -83,6 +83,17 @@ if matchingSupervision['flowWeight'] or matchingSupervision['attentionWeight']:
     name += "_FlowSup"
 if decalibration['resample']:
     name += f"_Resample{decalibration['rotationDeg']:g}deg{decalibration['translationM']:g}m"
+# KITTI colour cameras used for training: every time a training sample is loaded it takes one of these at
+# random, with its projection matrix from the sequence's calib.txt (P2 / P3; the ground-truth Tr is the
+# same for both). Trained on image_2 alone, the network learned that camera's LiDAR-camera geometry and
+# read image_3 (54 cm to the right) as a constant -36 cm lateral de-calibration. Both cameras keep it
+# from tying the result to one baseline. Validation keeps its index's camera.
+# Override: FCALIB_TRAIN_CAMERAS=image_2 (the index's camera only).
+trainCameras = [c.strip() for c in os.environ.get('FCALIB_TRAIN_CAMERAS', 'image_2,image_3').split(',') if c.strip()]
+if not trainCameras or set(trainCameras) - {'image_2', 'image_3'}:
+    raise ValueError(f"FCALIB_TRAIN_CAMERAS must list image_2 and / or image_3, got {trainCameras}")
+if len(trainCameras) > 1:
+    name += "_2Cams"
 # DataLoader worker processes, used for both the training and the validation loader
 numWorkers = 12
 chkPointFileName = '2024_2_3_21:18_ED_2.0538178968429563.pth'
