@@ -123,3 +123,22 @@ loss = ["MANHATTAN","GEODESIC","EUCTR"]
 # Loss weight needs to be the same size as loss 
 lossWeight = [0.5,2,1]
 
+# Warm start: initialize from a trained checkpoint (FCALIB_INIT=<path>, e.g. the stride-32 epoch-40 model)
+# instead of from scratch, and fine-tune. Weights with the same name and shape are loaded; the others
+# (e.g. the multi-scale embedding) start fresh. Each part trains with its own learning rate:
+#   newLR       the parts not in the checkpoint (they start from scratch)
+#   networkLR   the loaded network (already converged: adapt, do not relearn)
+#   backboneLR  the camera backbone, trained from the first epoch (it was in the loaded run)
+# with the usual warm-up, and a shorter schedule: `epochs`, learning rates x0.1 at `steps`, early
+# stopping not before minEpochs. A run with FCALIB_RESUME resumes its own checkpoints first; the warm
+# start only initializes a new run. Run name gets _WarmStart.
+warmStart = dict(checkpoint=os.environ.get('FCALIB_INIT', '').strip() or None,
+                 newLR=1e-3, networkLR=1e-4, backboneLR=1e-5, epochs=20, steps=[12, 17], minEpochs=8)
+if warmStart['checkpoint']:
+    name += "_WarmStart"
+    training['epoch'] = warmStart['epochs']
+    training['learningRate'] = warmStart['networkLR']
+    scheduler['step'] = warmStart['steps']
+    unfreezeImageEpoch = 0
+    imageBackboneLR = warmStart['backboneLR']
+    earlyStopping['minEpochs'] = warmStart['minEpochs']

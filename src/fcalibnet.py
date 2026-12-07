@@ -263,6 +263,25 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
     else:
         logging.info("No checkpoint to resume from. Training from scratch.")
 
+    # Warm start (config.warmStart): the parameters the init checkpoint lacks form their own optimizer
+    # group, also when resuming (the optimizer state needs the same groups); the weights are loaded only
+    # when the run starts fresh
+    newParamNames = set()
+    if config.warmStart['checkpoint']:
+        initPath = config.warmStart['checkpoint']
+        if not os.path.isabs(initPath) and not os.path.exists(initPath):
+            initPath = os.path.join(config.checkpointDir, initPath)
+        initState = torch.load(initPath, map_location='cpu', weights_only=False)['model_state_dict']
+        newParamNames = {n for n, _ in model.named_parameters() if n not in initState}
+        if checkpoint is None:
+            missing, unexpected = model.load_state_dict(initState, strict=False)
+            logging.info(f"Warm start from {initPath}: {len(initState) - len(unexpected)} tensors loaded, "
+                         f"{len(missing)} new ({len(newParamNames)} parameters, lr {config.warmStart['newLR']}), "
+                         f"{len(unexpected)} not used")
+            if unexpected:
+                logging.info(f"Warm start: checkpoint tensors not in this model: {unexpected[:10]}")
+        del initState
+
     if imageBackboneTrainable(startEpoch):
         # Resuming past the unfreeze epoch: the backbone is trained from the start of this run
         setImageBackboneTrainable(model, None, True)
@@ -311,9 +330,15 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
     backboneIds = {id(p) for p in rawModel.colorEfficientNet.parameters()}
     backboneLR = config.imageBackboneLR if imageBackboneTrainable(startEpoch) else 0.0
     trainableParams = [
-        {'params': [p for p in rawModel.parameters() if id(p) not in backboneIds], 'name': 'network'},
+        {'params': [p for n, p in rawModel.named_parameters() if id(p) not in backboneIds and n not in newParamNames],
+         'name': 'network'},
         {'params': list(rawModel.colorEfficientNet.parameters()), 'name': 'imageBackbone', 'lr': backboneLR},
     ]
+    if newParamNames:
+        # Warm start: the parts the init checkpoint lacks (never in the camera backbone, which is pretrained)
+        trainableParams.append({'params': [p for n, p in rawModel.named_parameters()
+                                           if n in newParamNames and id(p) not in backboneIds],
+                                'name': 'new', 'lr': config.warmStart['newLR']})
 
     # Setup optimizer
     if config.optimizer == 'Adam':
