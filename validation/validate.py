@@ -118,8 +118,10 @@ def best_checkpoint():
 
 
 def load_model(path, device):
-    model = fCalibNet()
     checkpoint = torch.load(path, map_location='cpu', weights_only=False)
+    # With or without the multi-scale tokens, whichever the checkpoint holds (whatever FCALIB_MULTISCALE says)
+    multiScale = any(k.startswith('colorMultiScale.') for k in checkpoint['model_state_dict'])
+    model = fCalibNet(multiScale=multiScale)
     model.load_state_dict(checkpoint['model_state_dict'])
     model.to(device).eval()
     return model, checkpoint.get('epoch')

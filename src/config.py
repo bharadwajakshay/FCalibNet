@@ -2,6 +2,15 @@ import os
 # Token cross-attention with 2D positional encoding and match offsets (model/crossAttention.py).
 # Checkpoints of the earlier FCalib_w_RESNET_n_Crossattention runs do not load into this architecture.
 name = "FCalib_w_RESNET_n_PosCrossAttention"
+# Multi-scale tokens (model/multiScale.py): layer2 (stride 8) and layer3 (stride 16) features of each
+# ResNet, brought onto the stride-32 grid by strided convs, are added to the cross-attention tokens of
+# both branches, so the matching sees finer detail along with the full backbone features. The
+# embedding starts as a no-op (zero-initialized output). detailChannels: width of the per-level
+# detail encoders. Off: FCALIB_MULTISCALE=0 (checkpoints of one do not load into the other).
+multiScaleTokens = dict(enabled=os.environ.get('FCALIB_MULTISCALE', '1').strip().lower() not in ('0', 'false', 'no', 'off'),
+                        detailChannels=256)
+if multiScaleTokens['enabled']:
+    name += "_MultiScale"
 mode = "Train" # Train / # Evaluate
 # Index built by src/dataprep/src/dataindex.py (default output: <repo>/data/dataIndex.json)
 datasetFile = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'dataIndex.json')

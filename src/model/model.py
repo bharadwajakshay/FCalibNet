@@ -9,11 +9,15 @@ from model.efficientNet import Conv2dNormActivation
 from collections import OrderedDict
 from torchinfo import summary
 from model.crossFeatureHighlight import crossFeatureHighlight
+from model.multiScale import backboneLevels, multiScaleEmbedding
 import config
 
 class fCalibNet(nn.Module):
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, multiScale=None, *args, **kwargs) -> None:
+        '''multiScale: embed layer2 / layer3 detail into the cross-attention tokens (default
+        config.multiScaleTokens['enabled']). Checkpoints without it load with multiScale=False.'''
         super().__init__(*args, **kwargs)
+        self.multiScale = config.multiScaleTokens['enabled'] if multiScale is None else multiScale
 
         self.colorEfficientNet = torchvision.models.resnet50(weights=torchvision.models.ResNet50_Weights.DEFAULT)
         self.colorEfficientNet = torch.nn.Sequential(OrderedDict([*(list(self.colorEfficientNet.named_children())[:-2])]))
@@ -29,6 +33,12 @@ class fCalibNet(nn.Module):
         # feature maps line up (cross-attention needs the same feature-map height)
         self.lidarUpScaleNet = nn.Sequential(*[nn.ConvTranspose2d(2048,2048,kernel_size=(3,3),stride=(1,1)),nn.ConvTranspose2d(2048,1024,kernel_size=(3,3),stride=(1,1))])
         self.imageUpScaleNet = nn.Sequential(*[nn.ConvTranspose2d(2048,2048,kernel_size=(3,3),stride=(1,1)),nn.ConvTranspose2d(2048,1024,kernel_size=(3,3),stride=(1,1))])
+
+        if self.multiScale:
+            # layer2 (stride 8) and layer3 (stride 16) detail added to each branch's stride-32 tokens
+            detail = config.multiScaleTokens['detailChannels']
+            self.colorMultiScale = multiScaleEmbedding(1024, detailChannels=detail)
+            self.lidarMultiScale = multiScaleEmbedding(1024, detailChannels=detail)
 
         # self.featureAnalysis = featureAnalysis()
         self.featureAnalysis = crossFeatureHighlight()
@@ -49,13 +59,20 @@ class fCalibNet(nn.Module):
 
     
     def extractFeatures(self, colorImage, lidarImage):
-        colorFeatureMap = self.colorEfficientNet(colorImage)
-        colorFeatureMap = self.imageUpScaleNet(colorFeatureMap)
-
-        lidarFeatureMap = self.lidarEfficientNet(lidarImage)
+        if self.multiScale:
+            colorLayer2, colorLayer3, colorFeatureMap = backboneLevels(self.colorEfficientNet, colorImage)
+            lidarLayer2, lidarLayer3, lidarFeatureMap = backboneLevels(self.lidarEfficientNet, lidarImage)
+        else:
+            colorFeatureMap = self.colorEfficientNet(colorImage)
+            lidarFeatureMap = self.lidarEfficientNet(lidarImage)
         lidarBackboneGrid = lidarFeatureMap.shape[2:]
+
+        colorFeatureMap = self.imageUpScaleNet(colorFeatureMap)
         lidarFeatureMap = self.lidarUpScaleNet(lidarFeatureMap)
-        
+        if self.multiScale:
+            colorFeatureMap = self.colorMultiScale(colorFeatureMap, colorLayer2, colorLayer3)
+            lidarFeatureMap = self.lidarMultiScale(lidarFeatureMap, lidarLayer2, lidarLayer3)
+
         x, matching = self.featureAnalysis(lidarFeatureMap, colorFeatureMap)
         # Backbone grid before the up-scaling: the up-scaling adds cells around it (see matchingLoss.py)
         matching['backboneGrid'] = tuple(lidarBackboneGrid)
