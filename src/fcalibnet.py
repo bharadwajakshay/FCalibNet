@@ -329,16 +329,33 @@ def runTraining(localRank, rank, worldSize, startTime, distributed, isMain):
     # updates), which keeps the optimizer and scheduler state the same before and after unfreezing.
     backboneIds = {id(p) for p in rawModel.colorEfficientNet.parameters()}
     backboneLR = config.imageBackboneLR if imageBackboneTrainable(startEpoch) else 0.0
+    named = list(rawModel.named_parameters())
     trainableParams = [
-        {'params': [p for n, p in rawModel.named_parameters() if id(p) not in backboneIds and n not in newParamNames],
+        {'params': [(n, p) for n, p in named if id(p) not in backboneIds and n not in newParamNames],
          'name': 'network'},
-        {'params': list(rawModel.colorEfficientNet.parameters()), 'name': 'imageBackbone', 'lr': backboneLR},
+        {'params': [(n, p) for n, p in named if id(p) in backboneIds], 'name': 'imageBackbone', 'lr': backboneLR},
     ]
     if newParamNames:
         # Warm start: the parts the init checkpoint lacks (never in the camera backbone, which is pretrained)
-        trainableParams.append({'params': [p for n, p in rawModel.named_parameters()
-                                           if n in newParamNames and id(p) not in backboneIds],
+        trainableParams.append({'params': [(n, p) for n, p in named if n in newParamNames and id(p) not in backboneIds],
                                 'name': 'new', 'lr': config.warmStart['newLR']})
+    # No weight decay on the zero-gated multi-scale embedding (model/multiScale.py): while its gate is 0
+    # its convs get no gradient, and Adam's (normalized) L2 decay alone would drive them to 0 within a
+    # few hundred steps, after which the gate gets no gradient either and the path stays dead. Each such
+    # group is split into a decayed and an undecayed ('...NoDecay') part with the same learning rate.
+    noDecay = {n for n, _ in named if 'MultiScale.' in n}
+    splitParams = []
+    for group in trainableParams:
+        decayed = [p for n, p in group['params'] if n not in noDecay]
+        undecayed = [p for n, p in group['params'] if n in noDecay]
+        if decayed or not undecayed:
+            splitParams.append(dict(group, params=decayed))
+        if undecayed:
+            splitParams.append(dict(group, params=undecayed, name=group['name'] + 'NoDecay', weight_decay=0.0))
+    trainableParams = splitParams
+    logging.info("Optimizer groups: " + ', '.join(
+        f"{g['name']} ({sum(p.numel() for p in g['params'])/1e6:.2f} M, weight decay "
+        f"{g.get('weight_decay', config.training['decayRate'])})" for g in trainableParams))
 
     # Setup optimizer
     if config.optimizer == 'Adam':
